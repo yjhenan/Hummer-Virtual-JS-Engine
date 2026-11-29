@@ -47,14 +47,14 @@
 // JS_GetException 会转移所有权
 // JS_Throw 会获取所有权
 // 所以如果存在异常，先获取所有权，再交还所有权，最终所有权依旧在
-// JSContext 中，QuickJS 目前 JS null 代表正常，未来考虑写成这样
-// !JS_IsUndefined(exceptionValue) && !JS_IsNull(exceptionValue)
+// QuickJS 2026 改了 JS_GetException 的正常返回值：无异常时是 JS_UNINITIALIZED，旧版是 JS_NULL。
+// 所以下面所有“无异常”判断都要同时认 JS_IsNull 和 JS_IsUninitialized。
 // NAPI_PREAMBLE 同时会检查 env->context
 #define NAPI_PREAMBLE(env)                                                                                             \
     {                                                                                                                  \
         CHECK_ARG(env, Exception)                                                                                      \
         JSValue exceptionValue = JS_GetException((env)->context);                                                      \
-        if (__builtin_expect(!JS_IsNull(exceptionValue), false))                                                       \
+        if (__builtin_expect(!(JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)), false))                                                       \
         {                                                                                                              \
             JS_Throw((env)->context, exceptionValue);                                                                  \
                                                                                                                        \
@@ -358,7 +358,7 @@ static JSValue callAsFunction(JSContext *ctx, JSValueConst thisVal, int argc, JS
     }
     // Check exception
     JSValue exceptionValue = JS_GetException(ctx);
-    if (!JS_IsNull(exceptionValue))
+    if (!(JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)))
     {
         JS_FreeValue(ctx, returnValue);
 
@@ -773,7 +773,7 @@ NAPIExceptionStatus napi_call_function(NAPIEnv env, NAPIValue thisValue, NAPIVal
     {
         JSValue exceptionValue = JS_GetException(env->context);
         processPendingTask(env);
-        if (JS_IsNull(exceptionValue))
+        if ((JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)))
         {
             env->isThrowNull = true;
         }
@@ -833,7 +833,7 @@ NAPIExceptionStatus napi_new_instance(NAPIEnv env, NAPIValue constructor, size_t
     {
         JSValue exceptionValue = JS_GetException(env->context);
         processPendingTask(env);
-        if (JS_IsNull(exceptionValue))
+        if ((JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)))
         {
             env->isThrowNull = true;
         }
@@ -1417,7 +1417,7 @@ NAPIErrorStatus napi_get_and_clear_last_exception(NAPIEnv env, NAPIValue *result
     CHECK_ARG(env->context, Error)
 
     JSValue exceptionValue = JS_GetException(env->context);
-    if (JS_IsNull(exceptionValue) && !env->isThrowNull)
+    if ((JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)) && !env->isThrowNull)
     {
         *result = (NAPIValue)&undefinedValue;
 
@@ -1475,7 +1475,7 @@ NAPIExceptionStatus NAPIRunScript(NAPIEnv env, const char *script, const char *s
     {
         JSValue exceptionValue = JS_GetException(env->context);
         processPendingTask(env);
-        if (JS_IsNull(exceptionValue))
+        if ((JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)))
         {
             env->isThrowNull = true;
         }
@@ -1623,7 +1623,7 @@ static JSValue callAsConstructor(JSContext *ctx, JSValueConst newTarget, int arg
     }
     // 异常处理
     JSValue exceptionValue = JS_GetException(ctx);
-    if (!JS_IsNull(exceptionValue))
+    if (!(JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)))
     {
         JS_FreeValue(ctx, thisValue);
 
@@ -1699,7 +1699,14 @@ NAPIExceptionStatus NAPIDefineClass(NAPIEnv env, const char *utf8name, NAPICallb
     *result = (NAPIValue)&handle->value;
     // .prototype .constructor
     // 会自动引用计数 +1
-    JS_SetConstructor(env->context, constructorValue, prototype);
+    // QuickJS 2026 把返回值从 void 改成 int，失败要按异常处理，不能静默忽略。
+    int constructorStatus = JS_SetConstructor(env->context, constructorValue, prototype);
+    if (__builtin_expect(constructorStatus == -1, false))
+    {
+        JS_FreeValue(env->context, prototype);
+
+        return NAPIExceptionPendingException;
+    }
     // context -> class_proto
     // 转移所有权
     JS_SetClassProto(env->context, constructorInfo->classId, prototype);
@@ -1955,7 +1962,7 @@ NAPI_EXPORT NAPIExceptionStatus NAPICompileToByteBuffer(NAPIEnv env, const char 
 
 exceptionHandler : {
     JSValue exceptionValue = JS_GetException(env->context);
-    if (JS_IsNull(exceptionValue))
+    if ((JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)))
     {
         env->isThrowNull = true;
     }
@@ -2015,7 +2022,7 @@ NAPI_EXPORT NAPIExceptionStatus NAPIRunByteBuffer(NAPIEnv env, const uint8_t *by
 
 exceptionHandler : {
     JSValue exceptionValue = JS_GetException(env->context);
-    if (JS_IsNull(exceptionValue))
+    if ((JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)))
     {
         env->isThrowNull = true;
     }
@@ -2029,7 +2036,7 @@ exceptionHandler : {
 exceptionHandlerWithProcess : {
     JSValue exceptionValue = JS_GetException(env->context);
     processPendingTask(env);
-    if (JS_IsNull(exceptionValue))
+    if ((JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)))
     {
         env->isThrowNull = true;
     }

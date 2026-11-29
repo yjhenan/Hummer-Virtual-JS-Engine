@@ -705,18 +705,13 @@ source_set("regexp") {
     ]
 }
 
-source_set("bf") {
-    configs = [":quickjs_build"]
-    sources = [
-        "third_party/quickjs/libbf.c"
-    ]
-}
-
 source_set("quickjs_source_set") {
     configs = [":quickjs_build"]
-    defines = ["CONFIG_VERSION=\"2021-03-27\""]
+    defines = ["CONFIG_VERSION=\"2026-06-04\""]
     sources = [
         "third_party/quickjs/quickjs.c",
+        # QuickJS 2026 把 dtoa 拆成独立编译单元；libbf/bignum 已移除。
+        "third_party/quickjs/dtoa.c",
     ]
 }
 source_set("napi_common") {
@@ -763,9 +758,7 @@ if (build_android) {
     # Android 已有 libquickjs.so，改名
         deps = [":quickjs_source_set", ":cutils", ":unicode", ":regexp", ":napi_common", ":napi_qjs_source_set"]
         ldflags = ["-lm","-Wl,-z,max-page-size=16384","-Wl,-z,common-page-size=16384"]
-        if (big_number) {
-            deps += [":bf"]
-        }
+        # qjs CLI 不在这里构建；repl.c 由 tools/build-qjs-cli.sh 调 qjsc 生成，不提交桩。
     }
     shared_library("hermes") {
         ldflags = ["-lc++", "-lm", "-llog"]
@@ -823,9 +816,6 @@ if (build_android) {
         static_library("quickjs") {
             complete_static_lib = true
             deps = [":napi_qjs_source_set", ":napi_common", ":quickjs_source_set", ":cutils", ":unicode", ":regexp"]
-            if (big_number) {
-                deps += [":bf"]
-            }
         }
         static_library("jsc") {
             complete_static_lib = true

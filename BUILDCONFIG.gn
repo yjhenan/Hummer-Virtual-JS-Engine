@@ -27,9 +27,6 @@ declare_args() {
 
     # build_mac 和 build_ios 配合，编译 mac 版本静态库
     build_mac = false
-
-    # QuickJS 专属
-    big_number = false
 }
 
 if (build_android) {
