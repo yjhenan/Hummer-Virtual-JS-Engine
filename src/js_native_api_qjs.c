@@ -1939,6 +1939,17 @@ NAPICommonStatus NAPIRequestInterrupt(NAPIRuntime runtime)
     return NAPICommonOK;
 }
 
+NAPICommonStatus NAPIClearInterrupt(NAPIRuntime runtime)
+{
+    CHECK_ARG(runtime, Common)
+
+    // 只清本结构体的原子标志，不触碰 JSRuntime，可以从其他线程调用。
+    // 用 store 而不是 exchange：这里不需要知道之前是否置位，清掉即可。
+    __atomic_store_n(&runtime->interrupt_requested, 0, __ATOMIC_SEQ_CST);
+
+    return NAPICommonOK;
+}
+
 NAPICommonStatus NAPIQueryAndClearMemoryLimitExceeded(NAPIRuntime runtime, bool *exceeded)
 {
     CHECK_ARG(runtime, Common)

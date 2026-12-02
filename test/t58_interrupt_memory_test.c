@@ -2,9 +2,10 @@
 //
 // 覆盖：
 // 1. 另一个线程请求中断，死循环在宽限期内返回，清标志后下一次执行正常；
-// 2. 内存分配超过上限时，即使作者用 try/catch 接住了 out of memory，宿主仍能查到标志；
-// 3. 查询会清除标志，之后的正常执行不再报超限；
-// 4. 空参数返回 NAPICommonInvalidArg。
+// 2. 两次执行之间请求的中断会留到下一次执行（正向对照），宿主执行前清除后不打断正常执行；
+// 3. 内存分配超过上限时，即使作者用 try/catch 接住了 out of memory，宿主仍能查到标志；
+// 4. 查询会清除标志，之后的正常执行不再报超限；
+// 5. 空参数返回 NAPICommonInvalidArg。
 //
 // 构建与运行见 tools/test-t58-win.sh（Windows + zig cc）。这里只做最小验证，
 // 不替代 Android 设备上的验收。
@@ -144,12 +145,56 @@ static void test_memory_limit(void)
     CHECK(NAPIFreeRuntime(runtime) == NAPICommonOK, "free runtime");
 }
 
+// 两次执行之间请求的中断不能打断下一次无关执行：宿主执行前清一次即可。
+static void test_clear_interrupt(void)
+{
+    printf("== test_clear_interrupt\n");
+    NAPIRuntime runtime = NULL;
+    CHECK(NAPICreateRuntime(&runtime) == NAPIErrorOK, "create runtime");
+
+    NAPIEnv env = NULL;
+    CHECK(NAPICreateEnv(&env, runtime) == NAPIErrorOK, "create env");
+
+    // 足够长的有限循环，能走到中断检查点（检查点每 10000 次轮询一次）。
+    static const char *finite_loop = "var s = 0; for (var i = 0; i < 2000000; i++) { s += i; }\ns;";
+
+    // 正向对照：执行之外请求的中断会留到下一次执行，正常脚本也会被打断。
+    CHECK(NAPIRequestInterrupt(runtime) == NAPICommonOK, "request interrupt between executions");
+    CHECK(NAPIRunScript(env, finite_loop, "t58-pending-interrupt", NULL) == NAPIExceptionPendingException,
+          "pending interrupt stops next execution");
+    CHECK(NAPIClearLastException(env) == NAPICommonOK, "clear pending interrupt exception");
+
+    // 宿主模式：执行前清除遗留请求，正常执行不被打断。
+    CHECK(NAPIRequestInterrupt(runtime) == NAPICommonOK, "request interrupt again");
+    CHECK(NAPIClearInterrupt(runtime) == NAPICommonOK, "clear interrupt before execution");
+
+    NAPIHandleScope scope = NULL;
+    CHECK(napi_open_handle_scope(env, &scope) == NAPIErrorOK, "open handle scope");
+    NAPIValue result = NULL;
+    CHECK(NAPIRunScript(env, finite_loop, "t58-after-clear", &result) == NAPIExceptionOK,
+          "execution after clear is not interrupted");
+    double value = 0;
+    CHECK(result != NULL && napi_get_value_double(env, result, &value) == NAPIErrorOK &&
+              value == 1999999000000.0,
+          "execution result is complete");
+    CHECK(napi_close_handle_scope(env, scope) == NAPICommonOK, "close handle scope");
+
+    // 清除之后标志为空：再跑一次正常脚本仍然成功。
+    CHECK(NAPIClearInterrupt(runtime) == NAPICommonOK, "clear when no request pending");
+    CHECK(NAPIRunScript(env, "1 + 1", "t58-after-clear-idle", NULL) == NAPIExceptionOK,
+          "execution after idle clear succeeds");
+
+    CHECK(NAPIFreeEnv(env) == NAPICommonOK, "free env");
+    CHECK(NAPIFreeRuntime(runtime) == NAPICommonOK, "free runtime");
+}
+
 static void test_invalid_args(void)
 {
     printf("== test_invalid_args\n");
     bool exceeded = false;
     CHECK(NAPISetRuntimeMemoryLimit(NULL, 0) == NAPICommonInvalidArg, "null runtime for set limit");
     CHECK(NAPIRequestInterrupt(NULL) == NAPICommonInvalidArg, "null runtime for request interrupt");
+    CHECK(NAPIClearInterrupt(NULL) == NAPICommonInvalidArg, "null runtime for clear interrupt");
     CHECK(NAPIQueryAndClearMemoryLimitExceeded(NULL, &exceeded) == NAPICommonInvalidArg,
           "null runtime for query");
 }
@@ -157,6 +202,7 @@ static void test_invalid_args(void)
 int main(void)
 {
     test_interrupt();
+    test_clear_interrupt();
     test_memory_limit();
     test_invalid_args();
 
