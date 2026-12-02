@@ -10,6 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/queue.h>
+// malloc_usable_size（Android/Linux）与 _msize（Windows，宿主机测试用）
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
 
 #include <limits.h>
 
@@ -108,9 +114,22 @@ struct OpaqueNAPIEnv
     bool isThrowNull;
 };
 
+// 自定义分配器的统计信息，作为 JSMallocState.opaque 传给 QuickJS。
+// JS_NewRuntime2 创建 runtime 期间就要用到它，所以内嵌在 OpaqueNAPIRuntime 里，
+// 结构体本身不搬家，指针一直有效。
+struct WSMemoryStats
+{
+    // 分配超过 JS_SetMemoryLimit 设的上限时置位；宿主查询后清零。
+    // 分配在 JS 执行线程写，查询可能来自宿主其他线程，所以用原子访问。
+    int limit_exceeded;
+};
+
 struct OpaqueNAPIRuntime
 {
     JSRuntime *runtime;           // size_t
+    struct WSMemoryStats memStats;
+    // 中断请求标志：任意线程原子置位，QuickJS 中断回调读到后清零并返回非零。
+    int interrupt_requested;
     JSClassID constructorClassId; // uint32_t
     JSClassID functionClassId;    // uint32_t
     JSClassID externalClassId;    // uint32_t
@@ -1714,13 +1733,136 @@ NAPIExceptionStatus NAPIDefineClass(NAPIEnv env, const char *utf8name, NAPICallb
     return NAPIExceptionOK;
 }
 
+// ---------------------------------------------------------------------------
+// 中断与内存上限（fork 扩展，见 include/napi/js_native_api.h 的说明）
+//
+// 内存上限：QuickJS 超限时抛的 out of memory 作者能 try/catch 接住，不能只看执行结果。
+// 这里用 JS_NewRuntime2 传入自己的分配器，语义照抄 quickjs.c 的默认分配器
+// （js_def_malloc/js_def_free/js_def_realloc/js_def_malloc_usable_size），
+// 只在“因 malloc_limit 拒绝分配”时额外置位 WSMemoryStats.limit_exceeded。
+// 代价：QuickJS 升级时要对照 quickjs.c 同步这几十行；MALLOC_OVERHEAD 口径与默认实现一致
+// （非 Apple 平台为 8，见 quickjs.c 顶部），否则统计值会与 JS_ComputeMemoryUsage 不一致。
+// ---------------------------------------------------------------------------
+
+#if defined(__APPLE__)
+#define WS_MALLOC_OVERHEAD 0
+#else
+#define WS_MALLOC_OVERHEAD 8
+#endif
+
+static size_t ws_malloc_usable_size(const void *ptr)
+{
+#if defined(__APPLE__)
+    return malloc_size(ptr);
+#elif defined(_WIN32)
+    return _msize((void *)ptr);
+#elif defined(__EMSCRIPTEN__)
+    return 0;
+#else
+    return malloc_usable_size((void *)ptr);
+#endif
+}
+
+// 因内存上限拒绝分配时置位；s->opaque 由 JS_NewRuntime2 的 opaque 参数带进来。
+static void ws_mark_limit_exceeded(JSMallocState *s)
+{
+    struct WSMemoryStats *stats = (struct WSMemoryStats *)s->opaque;
+    if (stats)
+    {
+        __atomic_store_n(&stats->limit_exceeded, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void *ws_malloc(JSMallocState *s, size_t size)
+{
+    void *ptr;
+
+    // 与 QuickJS 默认分配器一致：不分配 0 字节
+    assert(size != 0);
+
+    if (__builtin_expect(s->malloc_size + size > s->malloc_limit, 0))
+    {
+        ws_mark_limit_exceeded(s);
+        return NULL;
+    }
+    ptr = malloc(size);
+    if (!ptr)
+        return NULL;
+
+    s->malloc_count++;
+    s->malloc_size += ws_malloc_usable_size(ptr) + WS_MALLOC_OVERHEAD;
+    return ptr;
+}
+
+static void ws_free(JSMallocState *s, void *ptr)
+{
+    if (!ptr)
+        return;
+
+    s->malloc_count--;
+    s->malloc_size -= ws_malloc_usable_size(ptr) + WS_MALLOC_OVERHEAD;
+    free(ptr);
+}
+
+static void *ws_realloc(JSMallocState *s, void *ptr, size_t size)
+{
+    size_t old_size;
+
+    if (!ptr)
+    {
+        if (size == 0)
+            return NULL;
+        return ws_malloc(s, size);
+    }
+    old_size = ws_malloc_usable_size(ptr);
+    if (size == 0)
+    {
+        s->malloc_count--;
+        s->malloc_size -= old_size + WS_MALLOC_OVERHEAD;
+        free(ptr);
+        return NULL;
+    }
+    if (__builtin_expect(s->malloc_size + size - old_size > s->malloc_limit, 0))
+    {
+        ws_mark_limit_exceeded(s);
+        return NULL;
+    }
+
+    ptr = realloc(ptr, size);
+    if (!ptr)
+        return NULL;
+
+    s->malloc_size += ws_malloc_usable_size(ptr) - old_size;
+    return ptr;
+}
+
+static const JSMallocFunctions ws_malloc_funcs = {
+    ws_malloc,
+    ws_free,
+    ws_realloc,
+    ws_malloc_usable_size,
+};
+
+// QuickJS 在字节码检查点调用（JS_INTERRUPT_COUNTER_INIT = 10000 次轮询触发一次）。
+// 读到中断请求就清零并返回非零，QuickJS 随即抛 InternalError: interrupted。
+static int ws_interrupt_handler(JSRuntime *rt, void *opaque)
+{
+    (void)rt;
+    struct OpaqueNAPIRuntime *runtime = (struct OpaqueNAPIRuntime *)opaque;
+    // 用 exchange 原子地“读并清零”，保证同一请求只停一次执行
+    return __atomic_exchange_n(&runtime->interrupt_requested, 0, __ATOMIC_SEQ_CST) != 0;
+}
+
 NAPIErrorStatus NAPICreateRuntime(NAPIRuntime *runtime)
 {
     CHECK_ARG(runtime, Error)
 
     *runtime = malloc(sizeof(struct OpaqueNAPIRuntime));
     RETURN_STATUS_IF_FALSE(*runtime, NAPIErrorMemoryError)
-    (*runtime)->runtime = JS_NewRuntime();
+    (*runtime)->memStats.limit_exceeded = 0;
+    (*runtime)->interrupt_requested = 0;
+    // 用自己的分配器建 runtime，opaque 指向内嵌的统计信息（JS_NewRuntime2 会复制这个指针）
+    (*runtime)->runtime = JS_NewRuntime2(&ws_malloc_funcs, &(*runtime)->memStats);
     // JS_NewClassID only accept 0.
     // So we initialize classId field to 0.
     (*runtime)->constructorClassId = 0;
@@ -1734,6 +1876,8 @@ NAPIErrorStatus NAPICreateRuntime(NAPIRuntime *runtime)
     }
     JS_SetRuntimeOpaque((*runtime)->runtime, *runtime);
     JS_SetMaxStackSize((*runtime)->runtime, 4 * JS_DEFAULT_STACK_SIZE);
+    // 装上中断回调，opaque 指回 runtime，以便读取 interrupt_requested
+    JS_SetInterruptHandler((*runtime)->runtime, ws_interrupt_handler, *runtime);
     // 一定成功
     JS_NewClassID(&(*runtime)->constructorClassId);
     JS_NewClassID(&(*runtime)->functionClassId);
@@ -1772,6 +1916,38 @@ NAPIErrorStatus NAPICreateRuntime(NAPIRuntime *runtime)
     }
 
     return NAPIErrorOK;
+}
+
+NAPICommonStatus NAPISetRuntimeMemoryLimit(NAPIRuntime runtime, size_t limit)
+{
+    CHECK_ARG(runtime, Common)
+
+    // QuickJS 只把 limit 记到 malloc_state.malloc_limit，下一次分配时生效；
+    // 分配器在统一入口检查，所以这里不用碰已经在用的对象。
+    JS_SetMemoryLimit(runtime->runtime, limit);
+
+    return NAPICommonOK;
+}
+
+NAPICommonStatus NAPIRequestInterrupt(NAPIRuntime runtime)
+{
+    CHECK_ARG(runtime, Common)
+
+    // 只写本结构体的原子标志，不触碰 JSRuntime，可以从其他线程调用。
+    __atomic_store_n(&runtime->interrupt_requested, 1, __ATOMIC_SEQ_CST);
+
+    return NAPICommonOK;
+}
+
+NAPICommonStatus NAPIQueryAndClearMemoryLimitExceeded(NAPIRuntime runtime, bool *exceeded)
+{
+    CHECK_ARG(runtime, Common)
+    CHECK_ARG(exceeded, Common)
+
+    // 读并清零，避免同一次超限影响下一次执行的判断
+    *exceeded = __atomic_exchange_n(&runtime->memStats.limit_exceeded, 0, __ATOMIC_SEQ_CST) != 0;
+
+    return NAPICommonOK;
 }
 
 // NAPIGenericFailure/NAPIMemoryError

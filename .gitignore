@@ -73,3 +73,6 @@ Temporary Items
 /napi_ios.tar.gz
 /napi_hermes_android.tar.gz
 /napi_qjs_android.tar.gz
+# T53/T58 的 qjs 产物压缩包与本地构建目录不入库，只记 SHA256
+/napi_qjs_2026.tar.gz
+/.tooling/

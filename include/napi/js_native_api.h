@@ -119,6 +119,27 @@ NAPI_EXPORT NAPIExceptionStatus NAPIDefineClass(NAPIEnv env, const char *utf8nam
 
 NAPI_EXPORT NAPIErrorStatus NAPICreateRuntime(NAPIRuntime *runtime);
 
+// 以下三个是 fork 扩展，不属于 Node-API 标准，Hummer 的 Java 层通过 JNI 间接调用。
+
+// 设置 runtime 的内存上限（字节，按 QuickJS 的分配口径统计）。
+// 超过上限后 QuickJS 抛 InternalError: out of memory；该异常可以被作者 try/catch 接住，
+// 所以宿主要用 NAPIQueryAndClearMemoryLimitExceeded 判断是否真的触发过上限。
+// limit 传 (size_t)-1 表示不限制；上限按进程内整个 runtime 统计（多个上下文共用）。
+NAPI_EXPORT NAPICommonStatus NAPISetRuntimeMemoryLimit(NAPIRuntime runtime, size_t limit);
+
+// 请求中断 runtime 上当前正在执行的那一次 JS 执行。
+// 只做原子置位，可从其他线程（例如看门狗线程）安全调用，不接触 JSRuntime 内部状态。
+// QuickJS 在字节码检查点回调里读到标志后清零并抛 InternalError: interrupted，
+// 该异常作者 try/catch 接不住；清标志保证只停当前这一次执行，下一次不受影响。
+// 如果没有执行正在跑，标志会留到下一次执行；宿主应只在确认有执行进行中时调用。
+NAPI_EXPORT NAPICommonStatus NAPIRequestInterrupt(NAPIRuntime runtime);
+
+// 查询并清除“自上次查询以来是否触发过内存上限”的标志。
+// 标志由 NAPICreateRuntime 安装的自定义分配器在 QuickJS 分配超限时置位；
+// 返回 true 表示触发过，同时把标志清零，供下一次执行重新统计。
+// runtime/exceeded 为空返回 NAPICommonInvalidArg。
+NAPI_EXPORT NAPICommonStatus NAPIQueryAndClearMemoryLimitExceeded(NAPIRuntime runtime, bool *exceeded);
+
 NAPI_EXPORT NAPIErrorStatus NAPICreateEnv(NAPIEnv *env, NAPIRuntime runtime);
 
 NAPI_EXPORT NAPICommonStatus NAPIFreeEnv(NAPIEnv env);

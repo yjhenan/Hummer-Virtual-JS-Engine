@@ -1,0 +1,56 @@
+#!/bin/sh
+# T58 宿主机冒烟测试：编译并运行 test/t58_interrupt_memory_test.c。
+#
+# 用途：在没有 Android 设备/模拟器时，验证新增的中断与内存上限导出函数在宿主上的行为
+# （跨线程中断、超内存标志、下一次执行恢复）。只做最小验证，不替代 Android 设备验收。
+#
+# 依赖：
+# - zig 0.17+：只用来把 C 源码编成 COFF 目标文件（ZIG 环境变量可覆盖）
+# - MinGW-w64 gcc：只用来链接成 Windows 可执行文件，提供 msvcrt/启动文件（MINGW_GCC 可覆盖）
+# - sys/queue.h：NAPI 桥依赖；从 MSYS2 的 usr/include 复制到构建目录，避免把别的 MSYS 头
+#   （stdatomic.h、pthread.h）一起暴露给 zig 的 MinGW 目标（MSYS_INCLUDE 可覆盖）
+# - 仓库内的 QuickJS 源码（third_party/quickjs）与 NAPI 桥
+#
+# 为什么不直接 zig cc 一步编译链接：本机 zig 发行版缺 generic-mingw 头目录，
+# 链接时会去构建/拉取 MinGW CRT，长时间阻塞；分成“zig 编译 + MinGW 链接”可稳定复现。
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ZIG=${ZIG:-"D:/Tools/msys64/clang64/bin/zig.exe"}
+MINGW_GCC=${MINGW_GCC:-"D:/Tools/msys64/mingw64/bin/gcc.exe"}
+MSYS_INCLUDE=${MSYS_INCLUDE:-"D:/Tools/msys64/usr/include"}
+QJS="$ROOT/third_party/quickjs"
+OUT="$ROOT/.tooling/t58-test"
+
+[ -f "$ZIG" ] || { echo "MISSING: zig（$ZIG）" >&2; exit 1; }
+[ -f "$MINGW_GCC" ] || { echo "MISSING: MinGW gcc（$MINGW_GCC）" >&2; exit 1; }
+[ -f "$MSYS_INCLUDE/sys/queue.h" ] || { echo "MISSING: sys/queue.h（$MSYS_INCLUDE）" >&2; exit 1; }
+[ -f "$QJS/quickjs.c" ] || { echo "MISSING: quickjs 源码（$QJS）" >&2; exit 1; }
+
+rm -rf "$OUT"
+mkdir -p "$OUT/include/sys"
+cp "$MSYS_INCLUDE/sys/queue.h" "$OUT/include/sys/queue.h"
+
+# 与 build-qjs-win.sh 使用同一版本号；宿主机不做 16 KB 对齐
+CFLAGS="-fno-sanitize=all -target x86_64-windows-gnu -O1 -g -DNDEBUG \
+-DCONFIG_VERSION=\"2026-06-04\" -I$ROOT/include -I$QJS -I$OUT/include"
+
+SOURCES="$QJS/quickjs.c $QJS/dtoa.c $QJS/cutils.c $QJS/libunicode.c $QJS/libregexp.c \
+$ROOT/src/js_native_api_common.c $ROOT/src/js_native_api_qjs.c \
+$ROOT/test/t58_interrupt_memory_test.c"
+
+OBJS=""
+for src in $SOURCES; do
+  obj="$OUT/$(basename "$src" .c).o"
+  echo "== cc $(basename "$src")"
+  # zig 会注入 -fno-rtlib-defaultlib，未使用警告直接过滤
+  "$ZIG" cc $CFLAGS -c "$src" -o "$obj" 2>&1 | grep -v "argument unused during compilation" || true
+  [ -f "$obj" ] || { echo "FAILED: $src" >&2; exit 1; }
+  OBJS="$OBJS $obj"
+done
+
+echo "== link"
+"$MINGW_GCC" $OBJS -o "$OUT/t58_interrupt_memory_test.exe" -lm
+
+echo "== run"
+"$OUT/t58_interrupt_memory_test.exe"
