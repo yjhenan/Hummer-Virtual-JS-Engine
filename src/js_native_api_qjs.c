@@ -1843,14 +1843,19 @@ static const JSMallocFunctions ws_malloc_funcs = {
     ws_malloc_usable_size,
 };
 
-// QuickJS 在字节码检查点调用（JS_INTERRUPT_COUNTER_INIT = 10000 次轮询触发一次）。
+// QuickJS 在字节码检查点调用。正常情况下 interrupt_counter 每 10000 次轮询
+// 触发一次；NAPIRuntime 在请求中断时会同时置位 JSRuntime 的快路径标志
+// （T58 r7），此后每个检查点都会调用这里，不必等计数走完。
 // 读到中断请求就清零并返回非零，QuickJS 随即抛 InternalError: interrupted。
 static int ws_interrupt_handler(JSRuntime *rt, void *opaque)
 {
-    (void)rt;
     struct OpaqueNAPIRuntime *runtime = (struct OpaqueNAPIRuntime *)opaque;
     // 用 exchange 原子地“读并清零”，保证同一请求只停一次执行
-    return __atomic_exchange_n(&runtime->interrupt_requested, 0, __ATOMIC_SEQ_CST) != 0;
+    int requested = __atomic_exchange_n(&runtime->interrupt_requested, 0, __ATOMIC_SEQ_CST) != 0;
+    // T58 r7：同步清掉 runtime 上的快路径标志。漏清会让 js_poll_interrupts
+    // 此后每次检查都进这个非行内回调，轮询开销明显变大。
+    JS_ClearInterruptFlag(rt);
+    return requested;
 }
 
 NAPIErrorStatus NAPICreateRuntime(NAPIRuntime *runtime)
@@ -1933,8 +1938,12 @@ NAPICommonStatus NAPIRequestInterrupt(NAPIRuntime runtime)
 {
     CHECK_ARG(runtime, Common)
 
-    // 只写本结构体的原子标志，不触碰 JSRuntime，可以从其他线程调用。
+    // 写本结构体的原子标志，可以从其他线程调用。
     __atomic_store_n(&runtime->interrupt_requested, 1, __ATOMIC_SEQ_CST);
+    // T58 r7：同时置位 JSRuntime 的快路径标志，让检查点立即看到这次请求，
+    // 而不是等 interrupt_counter 的 10000 次轮询。只做一次原子存储，
+    // 不读写 runtime 的其他字段，仍然可以从其他线程调用。
+    JS_RequestInterruptFlag(runtime->runtime);
 
     return NAPICommonOK;
 }
@@ -1943,9 +1952,12 @@ NAPICommonStatus NAPIClearInterrupt(NAPIRuntime runtime)
 {
     CHECK_ARG(runtime, Common)
 
-    // 只清本结构体的原子标志，不触碰 JSRuntime，可以从其他线程调用。
+    // 清本结构体的原子标志，可以从其他线程调用。
     // 用 store 而不是 exchange：这里不需要知道之前是否置位，清掉即可。
     __atomic_store_n(&runtime->interrupt_requested, 0, __ATOMIC_SEQ_CST);
+    // T58 r7：同步清掉 JSRuntime 的快路径标志，否则清除请求后检查点仍会
+    // 每次都进中断回调（回调本身返回 0，不打断执行，但白费开销）。
+    JS_ClearInterruptFlag(runtime->runtime);
 
     return NAPICommonOK;
 }

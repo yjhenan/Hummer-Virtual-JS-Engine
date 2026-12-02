@@ -9,6 +9,19 @@ JavaScript 值，概念和操作通常映射到 ECMA-262 语言规范，API 具�
 4. 所有 JavaScript 值都抽象在一个名为 NAPIValue 的不透明类型后面。
 5. 如果出现 NAPIExceptionPendingException 说明出现 JS 异常，可以通过 napi_get_and_clear_last_exception 获取，或通过 NAPIClearLastException 清除
 
+## QuickJS 子模块与补丁
+
+`third_party/quickjs` 固定指向上游 `3d5e064`（QuickJS 2026-06-04），不要直接修改子模块工作区。
+仓库自己的改动以补丁形式放在 `patches/quickjs/`。构建时先把子模块复制到构建目录并应用全部补丁：
+
+1. `sh tools/prepare-qjs-source.sh <目标目录>`：复制子模块，按文件名顺序用 `git apply` 应用 `patches/quickjs/*.patch`；补丁打不上时报错退出，不继续编译
+2. `build-qjs-win.sh`、`tools/test-t58-win.sh`、`tools/build-qjs-cli.sh`、`build-qjs-android.sh` 已自动调用
+3. 手工 GN 构建需先执行 1，再给 `gn gen` 传 `qjs_src_dir="//<副本相对路径>"`；不传时用 `third_party/quickjs` 的未打补丁上游源码
+
+新增或修改 QuickJS 改动时，在子模块的本地分支提交，再用
+`git -C third_party/quickjs format-patch -1 <commit> --stdout > patches/quickjs/000N-说明.patch` 导出，
+最后把子模块指针恢复到 `3d5e064`。
+
 ## 代码静态分析
 
 ### JavaScriptCore
@@ -17,7 +30,8 @@ JavaScript 值，概念和操作通常映射到 ECMA-262 语言规范，API 具�
 
 ### QuickJS
 
-1. `clang --analyze src/js_native_api_qjs.c --analyzer-output html -o ./static_analyze_report -I./include -I./third_party/quickjs`
+1. `sh tools/prepare-qjs-source.sh .tooling/qjs-analysis-src`（应用 `patches/quickjs`，见上文）
+2. `clang --analyze src/js_native_api_qjs.c --analyzer-output html -o ./static_analyze_report -I./include -I./.tooling/qjs-analysis-src`
 
 ### Hermes
 

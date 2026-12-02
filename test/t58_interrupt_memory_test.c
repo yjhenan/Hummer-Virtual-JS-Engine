@@ -3,9 +3,13 @@
 // 覆盖：
 // 1. 另一个线程请求中断，死循环在宽限期内返回，清标志后下一次执行正常；
 // 2. 两次执行之间请求的中断会留到下一次执行（正向对照），宿主执行前清除后不打断正常执行；
-// 3. 内存分配超过上限时，即使作者用 try/catch 接住了 out of memory，宿主仍能查到标志；
-// 4. 查询会清除标志，之后的正常执行不再报超限；
-// 5. 空参数返回 NAPICommonInvalidArg。
+// 3. 每轮只有少量检查点、轮内长时间停在慢原生内建（大数组 fill）的循环，
+//    请求后应在下一个检查点就停（T58 r7 快路径回归）；
+// 4. 内存分配超过上限时，即使作者用 try/catch 接住了 out of memory，宿主仍能查到标志；
+// 5. 查询会清除标志，之后的正常执行不再报超限；
+// 6. 空参数返回 NAPICommonInvalidArg。
+//
+// 参数 bench：只跑纯 JS 热循环基准（修改前后各 3 次取中位数），用于量快路径开销。
 //
 // 构建与运行见 tools/test-t58-win.sh（Windows + zig cc）。这里只做最小验证，
 // 不替代 Android 设备上的验收。
@@ -17,8 +21,18 @@
 #include <windows.h>
 
 static int g_failures = 0;
-// 请求中断成功的时刻，用来量“请求到执行返回”的延迟
-static volatile ULONGLONG g_interrupt_requested_at = 0;
+// 请求中断成功的时刻（毫秒，QueryPerformanceCounter 口径），
+// 用来量“请求到执行返回”的延迟。跨线程写入，线程 join 之后再读。
+static volatile double g_interrupt_requested_at = 0;
+
+// 高精度毫秒计时。GetTickCount64 只有约 15.6 ms 分辨率，量不了本测试的延迟。
+static double now_ms(void)
+{
+    LARGE_INTEGER freq, counter;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&counter);
+    return (double)counter.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
 
 #define CHECK(cond, message)                                                                                           \
     do                                                                                                                 \
@@ -41,7 +55,7 @@ static DWORD WINAPI interrupt_thread(LPVOID arg)
     NAPICommonStatus status = NAPIRequestInterrupt((NAPIRuntime)arg);
     if (status == NAPICommonOK)
     {
-        g_interrupt_requested_at = GetTickCount64();
+        g_interrupt_requested_at = now_ms();
     }
     return (DWORD)status;
 }
@@ -56,12 +70,14 @@ static void test_interrupt(void)
     NAPIEnv env = NULL;
     CHECK(NAPICreateEnv(&env, runtime) == NAPIErrorOK, "create env");
 
+    g_interrupt_requested_at = 0;
     HANDLE thread = CreateThread(NULL, 0, interrupt_thread, runtime, 0, NULL);
     CHECK(thread != NULL, "start interrupt thread");
 
-    ULONGLONG start = GetTickCount64();
+    double start = now_ms();
     NAPIExceptionStatus status = NAPIRunScript(env, "var n = 0; for (;;) { n++; }", "t58-loop", NULL);
-    ULONGLONG elapsed = GetTickCount64() - start;
+    double stopped_at = now_ms();
+    double elapsed = stopped_at - start;
 
     WaitForSingleObject(thread, 5000);
     DWORD threadResult = 0;
@@ -72,11 +88,9 @@ static void test_interrupt(void)
     CHECK(status == NAPIExceptionPendingException, "infinite loop stopped with exception");
     CHECK(elapsed < 2000, "infinite loop stopped within 2s");
 
-    // 请求到返回的延迟（GetTickCount64 分辨率约 15.6 ms，这里只看数量级）。
-    // 等线程结束后再算，确保 g_interrupt_requested_at 已写入。
-    ULONGLONG stoppedAt = GetTickCount64();
-    ULONGLONG latency = stoppedAt > g_interrupt_requested_at ? stoppedAt - g_interrupt_requested_at : 0;
-    printf("INFO interrupt request -> return latency ~%llu ms\n", (unsigned long long)latency);
+    // 请求到返回的延迟。等线程结束后再算，确保 g_interrupt_requested_at 已写入。
+    double latency = stopped_at - g_interrupt_requested_at;
+    printf("INFO interrupt request -> return latency %.1f ms\n", latency);
     CHECK(latency < 500, "interrupt latency under 500 ms");
     CHECK(NAPIClearLastException(env) == NAPICommonOK, "clear interrupted exception");
 
@@ -188,6 +202,98 @@ static void test_clear_interrupt(void)
     CHECK(NAPIFreeRuntime(runtime) == NAPICommonOK, "free runtime");
 }
 
+// T58 r7 回归：每轮调用一个“慢原生内建”（大数组 fill，函数内部没有检查点），
+// 每轮只有少量字节码检查点。只靠 interrupt_counter 要几千轮才轮到一次回调；
+// 置位 runtime 快路径标志后，请求应当在当前这次内建返回后的下一个检查点就生效。
+static void test_slow_native_interrupt(void)
+{
+    printf("== test_slow_native_interrupt\n");
+    NAPIRuntime runtime = NULL;
+    CHECK(NAPICreateRuntime(&runtime) == NAPIErrorOK, "slow-native create runtime");
+
+    NAPIEnv env = NULL;
+    CHECK(NAPICreateEnv(&env, runtime) == NAPIErrorOK, "slow-native create env");
+
+    // 与设备上“吃内存”脚本同构：轮内是原生 fill，轮与轮之间才回到字节码。
+    // 每轮丢掉上一轮的大数组，内存峰值保持在几十 MB，避免把宿主机打爆。
+    static const char *script =
+        "var keep = [];\n"
+        "for (var i = 0; i < 5000; i++) {\n"
+        "  keep.length = 0;\n"
+        "  keep.push(new Array(1000000).fill(i));\n"
+        "}\n"
+        "0;\n";
+
+    g_interrupt_requested_at = 0;
+    HANDLE thread = CreateThread(NULL, 0, interrupt_thread, runtime, 0, NULL);
+    CHECK(thread != NULL, "slow-native start interrupt thread");
+
+    double start = now_ms();
+    NAPIExceptionStatus status = NAPIRunScript(env, script, "t58-slow-native", NULL);
+    double stopped_at = now_ms();
+
+    WaitForSingleObject(thread, 5000);
+    DWORD threadResult = 0;
+    GetExitCodeThread(thread, &threadResult);
+    CloseHandle(thread);
+    CHECK(threadResult == NAPICommonOK, "slow-native request interrupt from another thread");
+
+    CHECK(status == NAPIExceptionPendingException, "slow-native loop stopped with exception");
+    // 请求之后最多再跑完当前这次 fill，然后下一个检查点就停。
+    double latency = stopped_at - g_interrupt_requested_at;
+    printf("INFO slow-native stopped %.1f ms after request (script ran %.1f ms)\n", latency,
+           stopped_at - start);
+    CHECK(latency < 500, "slow-native stopped within 500 ms of request");
+
+    CHECK(NAPIClearLastException(env) == NAPICommonOK, "slow-native clear interrupted exception");
+    CHECK(NAPIFreeEnv(env) == NAPICommonOK, "slow-native free env");
+    CHECK(NAPIFreeRuntime(runtime) == NAPICommonOK, "slow-native free runtime");
+}
+
+// T58 r7 性能对照：纯 JS 热循环（1e8 次整数加法与分支），每轮都会走
+// js_poll_interrupts 的快路径。修改前没有那一次 relaxed 原子读，修改后有；
+// 用同一个可执行文件在修改前后各跑 3 次、取中位数比较，开销目标 < 5%。
+static void run_benchmark(void)
+{
+    printf("== benchmark\n");
+    NAPIRuntime runtime = NULL;
+    if (NAPICreateRuntime(&runtime) != NAPIErrorOK)
+    {
+        printf("BENCH ERROR create runtime\n");
+        return;
+    }
+    NAPIEnv env = NULL;
+    if (NAPICreateEnv(&env, runtime) != NAPIErrorOK)
+    {
+        printf("BENCH ERROR create env\n");
+        return;
+    }
+
+    static const char *script =
+        "var s = 0;\n"
+        "for (var i = 0; i < 100000000; i++) {\n"
+        "  if (i & 1) { s += i; } else { s -= 1; }\n"
+        "}\n"
+        "s;\n";
+
+    // 预热一次（含编译），不计时
+    NAPIRunScript(env, script, "t58-bench", NULL);
+
+    double samples[3];
+    for (int i = 0; i < 3; i++)
+    {
+        double start = now_ms();
+        NAPIExceptionStatus status = NAPIRunScript(env, script, "t58-bench", NULL);
+        samples[i] = now_ms() - start;
+        printf("BENCH run %d: %.1f ms (status=%d)\n", i + 1, samples[i], (int)status);
+    }
+
+    // 3 个样本的中位数：排序后取中间
+    double a = samples[0], b = samples[1], c = samples[2];
+    double median = a < b ? (b < c ? b : (a < c ? c : a)) : (a < c ? a : (b < c ? c : b));
+    printf("BENCH median: %.1f ms\n", median);
+}
+
 static void test_invalid_args(void)
 {
     printf("== test_invalid_args\n");
@@ -199,10 +305,18 @@ static void test_invalid_args(void)
           "null runtime for query");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    // 性能对照模式：只跑基准，不跑功能测试
+    if (argc > 1 && strcmp(argv[1], "bench") == 0)
+    {
+        run_benchmark();
+        return 0;
+    }
+
     test_interrupt();
     test_clear_interrupt();
+    test_slow_native_interrupt();
     test_memory_limit();
     test_invalid_args();
 

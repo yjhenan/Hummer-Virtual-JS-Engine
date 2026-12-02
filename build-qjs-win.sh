@@ -11,7 +11,8 @@
 #
 # 版本与依赖：
 # - NDK 28.2（默认 D:/Tools/android/sdk/ndk/28.2.13676358，可用 NDK 环境变量覆盖）
-# - QuickJS 2026-06-04（子模块 third_party/quickjs，commit 3d5e064）
+# - QuickJS 上游 3d5e064（2026-06-04）加 patches/quickjs/*.patch：构建时把子模块
+#   复制到 napi/quickjs-src 再按顺序打补丁，不修改子模块工作区
 # - CONFIG_VERSION 与 QuickJS 版本保持一致，升级时同步修改
 #
 # 16 KB 页：-Wl,-z,max-page-size=16384 与 -Wl,-z,common-page-size=16384 对四个 ABI 都加，
@@ -23,13 +24,17 @@ NDK=${NDK:-"D:/Tools/android/sdk/ndk/28.2.13676358"}
 CC="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe"
 [ -f "$CC" ] || { echo "MISSING: clang ($CC)" >&2; exit 1; }
 
-QJS="$ROOT/third_party/quickjs"
-[ -f "$QJS/quickjs.c" ] || { echo "MISSING: quickjs 源码（$QJS）" >&2; exit 1; }
+QJS_SRC="$ROOT/third_party/quickjs"
+[ -f "$QJS_SRC/quickjs.c" ] || { echo "MISSING: quickjs 子模块（$QJS_SRC）" >&2; exit 1; }
 
 OUT="$ROOT/napi"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 cp -R "$ROOT/include" "$OUT/include"
+
+# QuickJS 源码副本：上游子模块 + patches/quickjs；产物目录里的副本不进入压缩包
+QJS="$OUT/quickjs-src"
+sh "$ROOT/tools/prepare-qjs-source.sh" "$QJS"
 
 # 公共编译选项：对齐 GN 的 quickjs_build / napi_build 配置
 CFLAGS_COMMON="-Os -DNDEBUG -fPIC -funwind-tables -fstack-protector-strong \
@@ -67,6 +72,6 @@ build_abi x86_64           x86_64-linux-android21  ""
 # 打包：结构需为 ./libs/<abi>/libqjs.so 与 ./include/napi/*.h
 TARBALL="$ROOT/napi_qjs_2026.tar.gz"
 rm -f "$TARBALL"
-tar czf "$TARBALL" -C "$OUT" .
+tar czf "$TARBALL" -C "$OUT" --exclude=./quickjs-src .
 sha256sum "$TARBALL"
 echo "== wrote $TARBALL"

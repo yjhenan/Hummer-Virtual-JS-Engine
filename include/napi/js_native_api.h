@@ -128,9 +128,12 @@ NAPI_EXPORT NAPIErrorStatus NAPICreateRuntime(NAPIRuntime *runtime);
 NAPI_EXPORT NAPICommonStatus NAPISetRuntimeMemoryLimit(NAPIRuntime runtime, size_t limit);
 
 // 请求中断 runtime 上当前正在执行的那一次 JS 执行。
-// 只做原子置位，可从其他线程（例如看门狗线程）安全调用，不接触 JSRuntime 内部状态。
-// QuickJS 在字节码检查点回调里读到标志后清零并抛 InternalError: interrupted，
-// 该异常作者 try/catch 接不住；清标志保证只停当前这一次执行，下一次不受影响。
+// 只做原子置位，可从其他线程（例如看门狗线程）安全调用。
+// T58 r7 起同时置位 QuickJS runtime 的快路径标志：下一个字节码检查点就会
+// 进入中断回调，不再等到 interrupt_counter 走完 10000 次轮询；每轮检查点少、
+// 轮内又长时间停在原生内建（如大数组 fill）的脚本也能很快停下。
+// 回调读到标志后清零并抛 InternalError: interrupted，该异常作者 try/catch 接不住；
+// 清标志保证只停当前这一次执行，下一次不受影响。
 // 如果没有执行正在跑，标志会留到下一次执行；宿主应只在确认有执行进行中时调用。
 NAPI_EXPORT NAPICommonStatus NAPIRequestInterrupt(NAPIRuntime runtime);
 

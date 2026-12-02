@@ -27,6 +27,12 @@ declare_args() {
 
     # build_mac 和 build_ios 配合，编译 mac 版本静态库
     build_mac = false
+
+    # QuickJS 源码目录。默认指向上游子模块 third_party/quickjs；
+    # 仓库自己的改动在 patches/quickjs，构建前用 tools/prepare-qjs-source.sh
+    # 把源码复制到构建目录并打好补丁，再把该参数指向副本。
+    # build-qjs-android.sh 会自动准备副本并传入该参数。
+    qjs_src_dir = "third_party/quickjs"
 }
 
 if (build_android) {

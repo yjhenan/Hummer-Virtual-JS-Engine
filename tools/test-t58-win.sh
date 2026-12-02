@@ -9,7 +9,8 @@
 # - MinGW-w64 gcc：只用来链接成 Windows 可执行文件，提供 msvcrt/启动文件（MINGW_GCC 可覆盖）
 # - sys/queue.h：NAPI 桥依赖；从 MSYS2 的 usr/include 复制到构建目录，避免把别的 MSYS 头
 #   （stdatomic.h、pthread.h）一起暴露给 zig 的 MinGW 目标（MSYS_INCLUDE 可覆盖）
-# - 仓库内的 QuickJS 源码（third_party/quickjs）与 NAPI 桥
+# - QuickJS 上游 3d5e064 加 patches/quickjs/*.patch：复制子模块到构建目录后打补丁，
+#   不修改 third_party/quickjs 工作区
 #
 # 为什么不直接 zig cc 一步编译链接：本机 zig 发行版缺 generic-mingw 头目录，
 # 链接时会去构建/拉取 MinGW CRT，长时间阻塞；分成“zig 编译 + MinGW 链接”可稳定复现。
@@ -19,17 +20,21 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 ZIG=${ZIG:-"D:/Tools/msys64/clang64/bin/zig.exe"}
 MINGW_GCC=${MINGW_GCC:-"D:/Tools/msys64/mingw64/bin/gcc.exe"}
 MSYS_INCLUDE=${MSYS_INCLUDE:-"D:/Tools/msys64/usr/include"}
-QJS="$ROOT/third_party/quickjs"
+QJS_SRC="$ROOT/third_party/quickjs"
 OUT="$ROOT/.tooling/t58-test"
 
 [ -f "$ZIG" ] || { echo "MISSING: zig（$ZIG）" >&2; exit 1; }
 [ -f "$MINGW_GCC" ] || { echo "MISSING: MinGW gcc（$MINGW_GCC）" >&2; exit 1; }
 [ -f "$MSYS_INCLUDE/sys/queue.h" ] || { echo "MISSING: sys/queue.h（$MSYS_INCLUDE）" >&2; exit 1; }
-[ -f "$QJS/quickjs.c" ] || { echo "MISSING: quickjs 源码（$QJS）" >&2; exit 1; }
+[ -f "$QJS_SRC/quickjs.c" ] || { echo "MISSING: quickjs 子模块（$QJS_SRC）" >&2; exit 1; }
 
 rm -rf "$OUT"
 mkdir -p "$OUT/include/sys"
 cp "$MSYS_INCLUDE/sys/queue.h" "$OUT/include/sys/queue.h"
+
+# QuickJS 源码副本：上游子模块 + patches/quickjs
+QJS="$OUT/quickjs-src"
+sh "$ROOT/tools/prepare-qjs-source.sh" "$QJS"
 
 # 与 build-qjs-win.sh 使用同一版本号；宿主机不做 16 KB 对齐
 CFLAGS="-fno-sanitize=all -target x86_64-windows-gnu -O1 -g -DNDEBUG \

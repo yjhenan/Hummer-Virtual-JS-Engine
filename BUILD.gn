@@ -678,7 +678,8 @@ config("napi_build") {
 
 config("quickjs_build") {
     include_dirs = [
-        "third_party/quickjs"
+        # 默认是上游子模块；打了 patches/quickjs 的构建副本由 qjs_src_dir 指定
+        qjs_src_dir
     ]
     # TBD(ChasonTang): 是否可以干掉？
     cflags_c = ["-funsigned-char"]
@@ -687,21 +688,21 @@ config("quickjs_build") {
 source_set("cutils") {
     configs = [":quickjs_build"]
     sources = [
-        "third_party/quickjs/cutils.c",
+        "$qjs_src_dir/cutils.c",
     ]
 }
 
 source_set("unicode") {
     configs = [":quickjs_build"]
     sources = [
-        "third_party/quickjs/libunicode.c"
+        "$qjs_src_dir/libunicode.c"
     ]
 }
 
 source_set("regexp") {
     configs = [":quickjs_build"]
     sources = [
-        "third_party/quickjs/libregexp.c"
+        "$qjs_src_dir/libregexp.c"
     ]
 }
 
@@ -709,9 +710,9 @@ source_set("quickjs_source_set") {
     configs = [":quickjs_build"]
     defines = ["CONFIG_VERSION=\"2026-06-04\""]
     sources = [
-        "third_party/quickjs/quickjs.c",
+        "$qjs_src_dir/quickjs.c",
         # QuickJS 2026 把 dtoa 拆成独立编译单元；libbf/bignum 已移除。
-        "third_party/quickjs/dtoa.c",
+        "$qjs_src_dir/dtoa.c",
     ]
 }
 source_set("napi_common") {
