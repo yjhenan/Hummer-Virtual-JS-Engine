@@ -124,6 +124,16 @@ struct WSMemoryStats
     int limit_exceeded;
 };
 
+// 宿主导入的“模块名 → 源码”条目。名字是规范化后的模块名，源码复制一份自行持有，
+// 避免宿主在求值期间改动或释放缓冲区。只在 JS 线程读写。
+struct WSModuleSource
+{
+    char *name;
+    char *source; // 以 NUL 结尾，供 JS_Eval 直接使用
+    size_t source_len;
+    LIST_ENTRY(WSModuleSource) node;
+};
+
 struct OpaqueNAPIRuntime
 {
     JSRuntime *runtime;           // size_t
@@ -133,7 +143,23 @@ struct OpaqueNAPIRuntime
     JSClassID constructorClassId; // uint32_t
     JSClassID functionClassId;    // uint32_t
     JSClassID externalClassId;    // uint32_t
+    // 原生 ES 模块加载（fork 扩展）：宿主提供的规范化与取源码回调。
+    // 回调里拿到的 opaque 是 module_load_opaque，env 是当前求值的 NAPIEnv。
+    NAPIModuleNormalizeFunc module_normalize;
+    NAPIModuleLoadFunc module_load;
+    void *module_load_opaque;
+    // 当前正在求值的 env，供模块回调转成 JS 上下文；只在 NAPIRunModule 与
+    // processPendingTask 期间设置，退出时恢复为 NULL。
+    NAPIEnv active_env;
+    // 宿主通过 NAPISetModuleSource 预置的模块表；加载器先查表，未命中再回调宿主。
+    LIST_HEAD(, WSModuleSource) module_sources;
 };
+
+// 模块加载内部函数的前向声明：公开的 NAPI* 接口在 NAPIRunScript 之后，
+// 而具体实现在 NAPICreateRuntime 之前，先声明避免 C 的“先定义后使用”限制。
+static struct WSModuleSource *ws_find_module_source(struct OpaqueNAPIRuntime *runtime, const char *module_name);
+static void ws_set_import_meta_url(JSContext *ctx, JSModuleDef *module, const char *url);
+static void ws_free_module_sources(struct OpaqueNAPIRuntime *runtime);
 
 // 这个函数不会修改引用计数和所有权
 // NAPIHandleScopeEmpty/NAPIMemoryError
@@ -734,27 +760,68 @@ NAPICommonStatus napi_is_array(NAPIEnv env, NAPIValue value, bool *result)
     return NAPICommonOK;
 }
 
-static void processPendingTask(NAPIEnv env)
+// 执行 Promise/动态 import 产生的作业队列。
+// 返回 0：队列 drain 完；1：有未消费的中断请求，主动停止；-1：某个作业抛异常，
+// 异常留在 env->context，由调用方按普通 JS 异常处理（动态 import 失败也走这里）。
+// 与旧实现的区别：遇到中断或异常立即停止，不再吞掉异常继续 drain。
+static int processPendingTask(NAPIEnv env)
 {
     if (__builtin_expect(!env, false))
     {
-        return;
+        return 0;
     }
 
-    int error = 1;
-    do
+    struct OpaqueNAPIRuntime *runtime = (struct OpaqueNAPIRuntime *)env->runtime;
+    // 动态 import 的作业可能在此时触发新的模块加载，回调需要拿到 env 才能转成 JS 上下文。
+    // 作业里若再调用宿主并递归进入这里，退出时恢复外层值，不把外层的 env 清掉。
+    NAPIEnv saved_active_env = runtime->active_env;
+    runtime->active_env = env;
+    int result = 0;
+    for (;;)
     {
-        JSContext *context;
-        error = JS_ExecutePendingJob(JS_GetRuntime(env->context), &context);
-        if (error == -1)
+        // 中断请求还没被 QuickJS 检查点消费时，主动停止 drain，把请求留给宿主/看门狗。
+        if (__atomic_load_n(&runtime->interrupt_requested, __ATOMIC_SEQ_CST) != 0)
         {
-            // 正常情况下 JS_ExecutePendingJob 返回 -1
-            // 代表引擎内部异常，比如内存分配失败等
-            // TODO(ChasonTang): 测试 Promise 抛出异常的情况
-            JSValue inlineExceptionValue = JS_GetException(context);
-            JS_FreeValue(context, inlineExceptionValue);
+            result = 1;
+            break;
         }
-    } while (error != 0);
+        JSContext *context = NULL;
+        int error = JS_ExecutePendingJob(JS_GetRuntime(env->context), &context);
+        if (error == 0)
+        {
+            result = 0;
+            break;
+        }
+        if (error < 0)
+        {
+            // 作业抛异常（含动态 import 失败、中断）：停止 drain，异常留在 context。
+            result = -1;
+            break;
+        }
+        // error > 0：执行了一个作业，继续。
+    }
+    runtime->active_env = saved_active_env;
+    return result;
+}
+
+// 把 processPendingTask 的结果转成 NAPI 状态，供 5 个“先求值再 drain”的入口复用。
+static NAPIExceptionStatus dispatchPendingTask(NAPIEnv env)
+{
+    int status = processPendingTask(env);
+    if (status < 0)
+    {
+        JSValue exceptionValue = JS_GetException(env->context);
+        if (JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue))
+        {
+            env->isThrowNull = true;
+        }
+        else
+        {
+            JS_Throw(env->context, exceptionValue);
+        }
+        return NAPIExceptionPendingException;
+    }
+    return NAPIExceptionOK;
 }
 
 // NAPIMemoryError/NAPIPendingException + addValueToHandleScope
@@ -790,8 +857,8 @@ NAPIExceptionStatus napi_call_function(NAPIEnv env, NAPIValue thisValue, NAPIVal
     free(internalArgv);
     if (JS_IsException(returnValue))
     {
+        // 异常时不 drain 作业队列：动态 import 等任务可能再抛异常，交给调用方处理即可。
         JSValue exceptionValue = JS_GetException(env->context);
-        processPendingTask(env);
         if ((JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)))
         {
             env->isThrowNull = true;
@@ -803,7 +870,11 @@ NAPIExceptionStatus napi_call_function(NAPIEnv env, NAPIValue thisValue, NAPIVal
 
         return NAPIExceptionPendingException;
     }
-    processPendingTask(env);
+    if (dispatchPendingTask(env) != NAPIExceptionOK)
+    {
+        JS_FreeValue(env->context, returnValue);
+        return NAPIExceptionPendingException;
+    }
     if (result)
     {
         struct Handle *handle;
@@ -850,8 +921,8 @@ NAPIExceptionStatus napi_new_instance(NAPIEnv env, NAPIValue constructor, size_t
     free(internalArgv);
     if (JS_IsException(returnValue))
     {
+        // 异常时不 drain 作业队列：动态 import 等任务可能再抛异常，交给调用方处理即可。
         JSValue exceptionValue = JS_GetException(env->context);
-        processPendingTask(env);
         if ((JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)))
         {
             env->isThrowNull = true;
@@ -863,7 +934,11 @@ NAPIExceptionStatus napi_new_instance(NAPIEnv env, NAPIValue constructor, size_t
 
         return NAPIExceptionPendingException;
     }
-    processPendingTask(env);
+    if (dispatchPendingTask(env) != NAPIExceptionOK)
+    {
+        JS_FreeValue(env->context, returnValue);
+        return NAPIExceptionPendingException;
+    }
     struct Handle *handle;
     NAPIErrorStatus status = addValueToHandleScope(env, returnValue, &handle);
     if (__builtin_expect(status != NAPIErrorOK, false))
@@ -1492,8 +1567,8 @@ NAPIExceptionStatus NAPIRunScript(NAPIEnv env, const char *script, const char *s
     JSValue returnValue = JS_Eval(env->context, script, strlen(script), sourceUrl, JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(returnValue))
     {
+        // 异常时不 drain 作业队列：动态 import 等任务可能再抛异常，交给调用方处理即可。
         JSValue exceptionValue = JS_GetException(env->context);
-        processPendingTask(env);
         if ((JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)))
         {
             env->isThrowNull = true;
@@ -1505,7 +1580,11 @@ NAPIExceptionStatus NAPIRunScript(NAPIEnv env, const char *script, const char *s
 
         return NAPIExceptionPendingException;
     }
-    processPendingTask(env);
+    if (dispatchPendingTask(env) != NAPIExceptionOK)
+    {
+        JS_FreeValue(env->context, returnValue);
+        return NAPIExceptionPendingException;
+    }
     if (result)
     {
         struct Handle *returnHandle;
@@ -1524,6 +1603,191 @@ NAPIExceptionStatus NAPIRunScript(NAPIEnv env, const char *script, const char *s
     }
 
     return NAPIExceptionOK;
+}
+
+// ---- fork 扩展：原生 ES 模块加载 API ----
+
+NAPICommonStatus NAPISetModuleLoader(NAPIRuntime runtime, NAPIModuleNormalizeFunc normalize,
+                                     NAPIModuleLoadFunc load, void *opaque)
+{
+    CHECK_ARG(runtime, Common)
+
+    runtime->module_normalize = normalize;
+    runtime->module_load = load;
+    runtime->module_load_opaque = opaque;
+
+    return NAPICommonOK;
+}
+
+NAPICommonStatus NAPISetModuleSource(NAPIRuntime runtime, const char *module_name, const char *source,
+                                     size_t source_len)
+{
+    CHECK_ARG(runtime, Common)
+    CHECK_ARG(module_name, Common)
+
+    if (!source)
+    {
+        source = "";
+        source_len = 0;
+    }
+
+    size_t name_len = strlen(module_name);
+    char *name_copy = (char *)malloc(name_len + 1);
+    RETURN_STATUS_IF_FALSE(name_copy, NAPICommonInvalidArg)
+    memcpy(name_copy, module_name, name_len + 1);
+
+    char *source_copy = (char *)malloc(source_len + 1);
+    if (!source_copy)
+    {
+        free(name_copy);
+        return NAPICommonInvalidArg;
+    }
+    memcpy(source_copy, source, source_len);
+    source_copy[source_len] = '\0';
+
+    // 同名覆盖：保留原位置，替换内容。
+    struct WSModuleSource *entry = ws_find_module_source(runtime, module_name);
+    if (entry)
+    {
+        free(entry->name);
+        free(entry->source);
+        entry->name = name_copy;
+        entry->source = source_copy;
+        entry->source_len = source_len;
+        return NAPICommonOK;
+    }
+
+    entry = (struct WSModuleSource *)malloc(sizeof(struct WSModuleSource));
+    if (!entry)
+    {
+        free(name_copy);
+        free(source_copy);
+        return NAPICommonInvalidArg;
+    }
+    entry->name = name_copy;
+    entry->source = source_copy;
+    entry->source_len = source_len;
+    LIST_INSERT_HEAD(&runtime->module_sources, entry, node);
+
+    return NAPICommonOK;
+}
+
+NAPICommonStatus NAPIClearModuleSources(NAPIRuntime runtime)
+{
+    CHECK_ARG(runtime, Common)
+
+    ws_free_module_sources(runtime);
+    return NAPICommonOK;
+}
+
+// 以 ES 模块语义求值入口源码，返回入口模块的命名空间（default 即入口表）。
+// 静态 import/export、动态 import() 与 import.meta.url 都走同一条原生加载路径。
+// 不含顶层 await 的入口在返回时命名空间已求值完成；含顶层 await 的模块仍返回 Promise，
+// 需要等待的宿主另行处理（本轮不承诺顶层 await）。
+NAPIExceptionStatus NAPIRunModule(NAPIEnv env, const char *source, const char *sourceUrl, NAPIValue *result)
+{
+    NAPI_PREAMBLE(env)
+
+    if (!source)
+    {
+        source = "";
+    }
+    if (!sourceUrl)
+    {
+        sourceUrl = "";
+    }
+
+    struct OpaqueNAPIRuntime *runtime = (struct OpaqueNAPIRuntime *)env->runtime;
+    NAPIEnv saved_active_env = runtime->active_env;
+    runtime->active_env = env;
+
+    // 先编译成模块对象。QuickJS 在编译阶段就会 resolve 静态依赖并调用模块加载器。
+    JSValue module_func = JS_Eval(env->context, source, strlen(source), sourceUrl,
+                                  JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(module_func))
+    {
+        goto exceptionHandler;
+    }
+    JSModuleDef *module = JS_VALUE_GET_PTR(module_func);
+    ws_set_import_meta_url(env->context, module, sourceUrl);
+
+    // 链接并求值；返回值是模块求值 Promise。
+    JSValue returnValue = JS_EvalFunction(env->context, module_func);
+    if (JS_IsException(returnValue))
+    {
+        goto exceptionHandler;
+    }
+
+    // 动态 import、Promise 作业在此 drain；中断/异常时停止。
+    if (dispatchPendingTask(env) != NAPIExceptionOK)
+    {
+        JS_FreeValue(env->context, returnValue);
+        runtime->active_env = saved_active_env;
+        return NAPIExceptionPendingException;
+    }
+
+    // 模块求值错误体现在 Promise 上（例如顶层 throw），不会让 JS_EvalFunction 返回异常。
+    // drain 之后再检查一次，拒绝时把原因按普通 JS 异常抛给调用方。
+    if (JS_PromiseState(env->context, returnValue) == JS_PROMISE_REJECTED)
+    {
+        JSValue reason = JS_PromiseResult(env->context, returnValue);
+        JS_FreeValue(env->context, returnValue);
+        if (JS_IsNull(reason) || JS_IsUninitialized(reason))
+        {
+            env->isThrowNull = true;
+            JS_FreeValue(env->context, reason);
+        }
+        else
+        {
+            // JS_Throw 取得 reason 的所有权
+            JS_Throw(env->context, reason);
+        }
+        runtime->active_env = saved_active_env;
+        return NAPIExceptionPendingException;
+    }
+
+    // 入口模块的命名空间（default 即入口表）。
+    JSValue namespaceValue = JS_GetModuleNamespace(env->context, module);
+    JS_FreeValue(env->context, returnValue);
+    if (JS_IsException(namespaceValue))
+    {
+        goto exceptionHandler;
+    }
+    runtime->active_env = saved_active_env;
+
+    if (result)
+    {
+        struct Handle *returnHandle;
+        NAPIErrorStatus status = addValueToHandleScope(env, namespaceValue, &returnHandle);
+        if (__builtin_expect(status != NAPIErrorOK, false))
+        {
+            JS_FreeValue(env->context, namespaceValue);
+
+            return (NAPIExceptionStatus)status;
+        }
+        *result = (NAPIValue)&returnHandle->value;
+    }
+    else
+    {
+        JS_FreeValue(env->context, namespaceValue);
+    }
+
+    return NAPIExceptionOK;
+
+exceptionHandler:
+    runtime->active_env = saved_active_env;
+    {
+        JSValue exceptionValue = JS_GetException(env->context);
+        if (JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue))
+        {
+            env->isThrowNull = true;
+        }
+        else
+        {
+            JS_Throw(env->context, exceptionValue);
+        }
+    }
+    return NAPIExceptionPendingException;
 }
 
 static void functionFinalizer(JSRuntime *rt, JSValue val)
@@ -1858,6 +2122,136 @@ static int ws_interrupt_handler(JSRuntime *rt, void *opaque)
     return requested;
 }
 
+// ---- fork 扩展：原生 ES 模块加载 ----
+// 设计约定：
+// - C 侧不读文件系统；模块名规范化与源码都来自宿主回调（Hummer JNI 再转给 Java/Kotlin）。
+// - 宿主可先用 NAPISetModuleSource 预置整张模块表，加载器先查表，未命中再回调。
+// - 回调里的字符串只在调用期间有效；本文件立即复制/编译，不保留宿主指针。
+
+// QuickJS 在 JS 线程调用，要求返回 js_malloc 分配的字符串。
+static char *ws_module_normalize(JSContext *ctx, const char *base_name, const char *module_name, void *opaque)
+{
+    struct OpaqueNAPIRuntime *runtime = (struct OpaqueNAPIRuntime *)opaque;
+    if (__builtin_expect(!module_name, false))
+    {
+        return NULL;
+    }
+
+    // 宿主没提供规范化器时原样返回：只适用于说明符已经是规范名（例如预置表）
+    // 或宿主自己保证 import 写法固定的场景。相对路径与路径校验由宿主负责。
+    if (!runtime->module_normalize)
+    {
+        return js_strdup(ctx, module_name);
+    }
+
+    // 缓冲区足够放常见模块名；超长视为无法解析，避免在 C 侧动态管理宿主字符串。
+    char buffer[1024];
+    size_t out_len = 0;
+    NAPICommonStatus status = runtime->module_normalize(runtime->module_load_opaque, runtime->active_env, base_name,
+                                                        module_name, buffer, sizeof(buffer), &out_len);
+    if (status != NAPICommonOK || out_len >= sizeof(buffer))
+    {
+        return NULL;
+    }
+    buffer[out_len] = '\0';
+    return js_strdup(ctx, buffer);
+}
+
+static struct WSModuleSource *ws_find_module_source(struct OpaqueNAPIRuntime *runtime, const char *module_name)
+{
+    struct WSModuleSource *entry;
+    LIST_FOREACH(entry, &runtime->module_sources, node)
+    {
+        if (strcmp(entry->name, module_name) == 0)
+        {
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+// 给模块对象填 import.meta.url（可选能力）。失败不影响模块求值。
+static void ws_set_import_meta_url(JSContext *ctx, JSModuleDef *module, const char *url)
+{
+    JSValue meta = JS_GetImportMeta(ctx, module);
+    if (JS_IsException(meta))
+    {
+        // 清掉异常，避免污染后续求值
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return;
+    }
+    if (!JS_IsObject(meta))
+    {
+        JS_FreeValue(ctx, meta);
+        return;
+    }
+    JSValue url_value = JS_NewString(ctx, url ? url : "");
+    if (JS_IsException(url_value))
+    {
+        JS_FreeValue(ctx, meta);
+        return;
+    }
+    JS_DefinePropertyValueStr(ctx, meta, "url", url_value, JS_PROP_C_W_E);
+    JS_FreeValue(ctx, meta);
+}
+
+// QuickJS 的模块加载器：同步返回 JSModuleDef*。宿主源码取不到时抛 ReferenceError，
+// 异常信息带模块名，最终由 JS 调用方拿到带位置信息的堆栈。
+static JSModuleDef *ws_module_loader(JSContext *ctx, const char *module_name, void *opaque)
+{
+    struct OpaqueNAPIRuntime *runtime = (struct OpaqueNAPIRuntime *)opaque;
+    const char *source = NULL;
+    size_t source_len = 0;
+
+    struct WSModuleSource *entry = ws_find_module_source(runtime, module_name);
+    if (entry)
+    {
+        source = entry->source;
+        source_len = entry->source_len;
+    }
+    else if (runtime->module_load)
+    {
+        NAPICommonStatus status =
+            runtime->module_load(runtime->module_load_opaque, runtime->active_env, module_name, &source, &source_len);
+        if (status != NAPICommonOK || !source)
+        {
+            JS_ThrowReferenceError(ctx, "cannot load module '%s'", module_name);
+            return NULL;
+        }
+    }
+    else
+    {
+        JS_ThrowReferenceError(ctx, "cannot load module '%s'", module_name);
+        return NULL;
+    }
+
+    // 只编译，不在这里求值；QuickJS 会在解析完成后递归 resolve 依赖，
+    // 因此加载器可能嵌套调用。
+    JSValue module_func = JS_Eval(ctx, source, source_len, module_name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(module_func))
+    {
+        return NULL;
+    }
+    JSModuleDef *module = JS_VALUE_GET_PTR(module_func);
+    // import.meta 是可选能力；有就补一个 url。
+    ws_set_import_meta_url(ctx, module, module_name);
+    // 模块已被 runtime 引用，释放这里的 JSValue 不会释放 module。
+    JS_FreeValue(ctx, module_func);
+    return module;
+}
+
+static void ws_free_module_sources(struct OpaqueNAPIRuntime *runtime)
+{
+    struct WSModuleSource *entry, *temp;
+    LIST_FOREACH_SAFE(entry, &runtime->module_sources, node, temp)
+    {
+        LIST_REMOVE(entry, node);
+        free(entry->name);
+        free(entry->source);
+        free(entry);
+    }
+}
+
 NAPIErrorStatus NAPICreateRuntime(NAPIRuntime *runtime)
 {
     CHECK_ARG(runtime, Error)
@@ -1866,6 +2260,11 @@ NAPIErrorStatus NAPICreateRuntime(NAPIRuntime *runtime)
     RETURN_STATUS_IF_FALSE(*runtime, NAPIErrorMemoryError)
     (*runtime)->memStats.limit_exceeded = 0;
     (*runtime)->interrupt_requested = 0;
+    (*runtime)->module_normalize = NULL;
+    (*runtime)->module_load = NULL;
+    (*runtime)->module_load_opaque = NULL;
+    (*runtime)->active_env = NULL;
+    LIST_INIT(&(*runtime)->module_sources);
     // 用自己的分配器建 runtime，opaque 指向内嵌的统计信息（JS_NewRuntime2 会复制这个指针）
     (*runtime)->runtime = JS_NewRuntime2(&ws_malloc_funcs, &(*runtime)->memStats);
     // JS_NewClassID only accept 0.
@@ -1883,6 +2282,8 @@ NAPIErrorStatus NAPICreateRuntime(NAPIRuntime *runtime)
     JS_SetMaxStackSize((*runtime)->runtime, 4 * JS_DEFAULT_STACK_SIZE);
     // 装上中断回调，opaque 指回 runtime，以便读取 interrupt_requested
     JS_SetInterruptHandler((*runtime)->runtime, ws_interrupt_handler, *runtime);
+    // 装上原生 ES 模块加载器；宿主回调为空时只查 NAPISetModuleSource 预置表。
+    JS_SetModuleLoaderFunc((*runtime)->runtime, ws_module_normalize, ws_module_loader, *runtime);
     // 一定成功
     JS_NewClassID(&(*runtime)->constructorClassId);
     JS_NewClassID(&(*runtime)->functionClassId);
@@ -2084,6 +2485,8 @@ NAPICommonStatus NAPIFreeRuntime(NAPIRuntime runtime)
 {
     CHECK_ARG(runtime, Common)
 
+    // 释放宿主导入的模块表；runtime 结构体本身沿用既有约定不 free（T58 记的 ABA 风险）。
+    ws_free_module_sources(runtime);
     JS_FreeRuntime(runtime->runtime);
 
     return NAPICommonOK;
@@ -2199,7 +2602,11 @@ NAPI_EXPORT NAPIExceptionStatus NAPIRunByteBuffer(NAPIEnv env, const uint8_t *by
     {
         goto exceptionHandlerWithProcess;
     }
-    processPendingTask(env);
+    if (dispatchPendingTask(env) != NAPIExceptionOK)
+    {
+        JS_FreeValue(env->context, returnValue);
+        return NAPIExceptionPendingException;
+    }
     if (result)
     {
         struct Handle *returnHandle;
@@ -2233,8 +2640,8 @@ exceptionHandler : {
     return NAPIExceptionPendingException;
 
 exceptionHandlerWithProcess : {
+    // 异常时不 drain 作业队列：动态 import 等任务可能再抛异常，交给调用方处理即可。
     JSValue exceptionValue = JS_GetException(env->context);
-    processPendingTask(env);
     if ((JS_IsNull(exceptionValue) || JS_IsUninitialized(exceptionValue)))
     {
         env->isThrowNull = true;

@@ -119,7 +119,7 @@ NAPI_EXPORT NAPIExceptionStatus NAPIDefineClass(NAPIEnv env, const char *utf8nam
 
 NAPI_EXPORT NAPIErrorStatus NAPICreateRuntime(NAPIRuntime *runtime);
 
-// 以下四个是 fork 扩展，不属于 Node-API 标准，Hummer 的 Java 层通过 JNI 间接调用。
+// 以下为 fork 扩展，不属于 Node-API 标准，Hummer 的 Java 层通过 JNI 间接调用。
 
 // 设置 runtime 的内存上限（字节，按 QuickJS 的分配口径统计）。
 // 超过上限后 QuickJS 抛 InternalError: out of memory；该异常可以被作者 try/catch 接住，
@@ -147,6 +147,43 @@ NAPI_EXPORT NAPICommonStatus NAPIClearInterrupt(NAPIRuntime runtime);
 // 返回 true 表示触发过，同时把标志清零，供下一次执行重新统计。
 // runtime/exceeded 为空返回 NAPICommonInvalidArg。
 NAPI_EXPORT NAPICommonStatus NAPIQueryAndClearMemoryLimitExceeded(NAPIRuntime runtime, bool *exceeded);
+
+// ---- fork 扩展：原生 ES 模块加载 ----
+// C 侧不读文件系统。模块名规范化与源码都由宿主提供（Hummer JNI 转给 Java/Kotlin）；
+// 宿主也可以先用 NAPISetModuleSource 预置整张模块表，加载器先查表，未命中再回调。
+// 所有回调都在 JS 线程、一次求值的过程中同步调用。
+
+// 规范化模块名。base_name 是引用方模块名（入口或已规范化名），module_name 是 import 原始说明符。
+// 把以 NUL 结尾的 UTF-8 规范名写进 out（容量 out_capacity 含结尾 NUL），长度写进 out_length。
+// 返回 NAPICommonOK 表示成功；返回其它状态或超长时，加载器会向 JS 抛 cannot load module。
+typedef NAPICommonStatus (*NAPIModuleNormalizeFunc)(void *opaque, NAPIEnv env, const char *base_name,
+                                                    const char *module_name, char *out, size_t out_capacity,
+                                                    size_t *out_length);
+
+// 按规范化模块名取源码。成功时 *source 指向 UTF-8 源码，*source_len 为字节数；
+// 源码只需在回调返回后、加载器完成本次 JS_Eval 前保持有效。取不到时返回非 OK。
+typedef NAPICommonStatus (*NAPIModuleLoadFunc)(void *opaque, NAPIEnv env, const char *module_name,
+                                               const char **source, size_t *source_len);
+
+// 给 runtime 安装模块加载回调。normalize 为空时按原样返回说明符（宿主需保证说明符已是规范名）；
+// load 为空时只查 NAPISetModuleSource 预置表。opaque 原样回传给两个回调。
+NAPI_EXPORT NAPICommonStatus NAPISetModuleLoader(NAPIRuntime runtime, NAPIModuleNormalizeFunc normalize,
+                                                 NAPIModuleLoadFunc load, void *opaque);
+
+// 预置一条“模块名 → 源码”。runtime 会复制名字与源码，直到 NAPIClearModuleSources 或 runtime 释放。
+// 同名重复设置会覆盖。用于宿主一次性注入整张模块图，避免每次 import 都过 JNI。
+NAPI_EXPORT NAPICommonStatus NAPISetModuleSource(NAPIRuntime runtime, const char *module_name,
+                                                 const char *source, size_t source_len);
+
+// 清空预置模块表。不影响已求值的模块。
+NAPI_EXPORT NAPICommonStatus NAPIClearModuleSources(NAPIRuntime runtime);
+
+// 以 ES 模块语义求值入口源码（JS_EVAL_TYPE_MODULE），返回入口模块的命名空间对象。
+// 支持静态 import/export、动态 import() 与 import.meta.url；顶层 await 产生的 Promise
+// 作业会在返回前排空，中断/异常时停止排空并保留异常（带模块名与行列号）。
+// 现有 NAPIRunScript 的脚本模式行为不变。
+NAPI_EXPORT NAPIExceptionStatus NAPIRunModule(NAPIEnv env, const char *source, const char *sourceUrl,
+                                              NAPIValue *result);
 
 NAPI_EXPORT NAPIErrorStatus NAPICreateEnv(NAPIEnv *env, NAPIRuntime runtime);
 
