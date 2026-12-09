@@ -140,6 +140,11 @@ struct OpaqueNAPIRuntime
     struct WSMemoryStats memStats;
     // 中断请求标志：任意线程原子置位，QuickJS 中断回调读到后清零并返回非零。
     int interrupt_requested;
+    // 本次 drain 中是否消费过中断请求。中断可能落在 Promise 作业里，被模块求值
+    // 转成 Promise 拒绝而不是作业异常；只看 interrupt_requested 会漏掉这种情况。
+    int interrupt_consumed;
+    // processPendingTask 的嵌套深度：只有最外层负责清空上面的标记。
+    int drain_depth;
     JSClassID constructorClassId; // uint32_t
     JSClassID functionClassId;    // uint32_t
     JSClassID externalClassId;    // uint32_t
@@ -776,6 +781,14 @@ static int processPendingTask(NAPIEnv env)
     // 作业里若再调用宿主并递归进入这里，退出时恢复外层值，不把外层的 env 清掉。
     NAPIEnv saved_active_env = runtime->active_env;
     runtime->active_env = env;
+    // 只有最外层负责清零“本次 drain 消费过中断”的标记；嵌套调用的结果会作为
+    // 作业异常向上传播，不能把外层的标记清掉。
+    int outermost = runtime->drain_depth == 0;
+    if (outermost)
+    {
+        __atomic_store_n(&runtime->interrupt_consumed, 0, __ATOMIC_SEQ_CST);
+    }
+    runtime->drain_depth++;
     int result = 0;
     for (;;)
     {
@@ -789,7 +802,9 @@ static int processPendingTask(NAPIEnv env)
         int error = JS_ExecutePendingJob(JS_GetRuntime(env->context), &context);
         if (error == 0)
         {
-            result = 0;
+            // 队列已空。若某个作业里的中断被模块求值转成了 Promise 拒绝（没有让
+            // 作业本身抛异常），仍要按中断失败返回，不能当成成功。
+            result = __atomic_load_n(&runtime->interrupt_consumed, __ATOMIC_SEQ_CST) != 0 ? 1 : 0;
             break;
         }
         if (error < 0)
@@ -798,8 +813,14 @@ static int processPendingTask(NAPIEnv env)
             result = -1;
             break;
         }
-        // error > 0：执行了一个作业，继续。
+        // error > 0：执行了一个作业。中断也可能在这个作业里被消费，立即停止。
+        if (__atomic_load_n(&runtime->interrupt_consumed, __ATOMIC_SEQ_CST) != 0)
+        {
+            result = 1;
+            break;
+        }
     }
+    runtime->drain_depth--;
     runtime->active_env = saved_active_env;
     return result;
 }
@@ -808,6 +829,16 @@ static int processPendingTask(NAPIEnv env)
 static NAPIExceptionStatus dispatchPendingTask(NAPIEnv env)
 {
     int status = processPendingTask(env);
+    if (status > 0)
+    {
+        // 两种中断都按失败返回：请求在 drain 前到达但还没有 JS 检查点消费；
+        // 或请求在 Promise 作业里被消费、却只把 Promise 拒绝而没有让作业抛异常。
+        // 这里补一个与 QuickJS 检查点一致的 InternalError: interrupted；
+        // 未消费的请求本身留给宿主 NAPIClearInterrupt 清理。
+        JS_ThrowInternalError(env->context, "interrupted");
+        JS_SetUncatchableException(env->context, 1);
+        return NAPIExceptionPendingException;
+    }
     if (status < 0)
     {
         JSValue exceptionValue = JS_GetException(env->context);
@@ -2116,6 +2147,12 @@ static int ws_interrupt_handler(JSRuntime *rt, void *opaque)
     struct OpaqueNAPIRuntime *runtime = (struct OpaqueNAPIRuntime *)opaque;
     // 用 exchange 原子地“读并清零”，保证同一请求只停一次执行
     int requested = __atomic_exchange_n(&runtime->interrupt_requested, 0, __ATOMIC_SEQ_CST) != 0;
+    if (requested)
+    {
+        // 记录“本次 drain 确实消费过中断”，供 processPendingTask 判断 Promise 作业
+        // 把中断转成拒绝后是否仍要按失败返回。
+        __atomic_store_n(&runtime->interrupt_consumed, 1, __ATOMIC_SEQ_CST);
+    }
     // T58 r7：同步清掉 runtime 上的快路径标志。漏清会让 js_poll_interrupts
     // 此后每次检查都进这个非行内回调，轮询开销明显变大。
     JS_ClearInterruptFlag(rt);
@@ -2260,6 +2297,8 @@ NAPIErrorStatus NAPICreateRuntime(NAPIRuntime *runtime)
     RETURN_STATUS_IF_FALSE(*runtime, NAPIErrorMemoryError)
     (*runtime)->memStats.limit_exceeded = 0;
     (*runtime)->interrupt_requested = 0;
+    (*runtime)->interrupt_consumed = 0;
+    (*runtime)->drain_depth = 0;
     (*runtime)->module_normalize = NULL;
     (*runtime)->module_load = NULL;
     (*runtime)->module_load_opaque = NULL;

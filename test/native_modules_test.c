@@ -48,7 +48,7 @@ static const struct TestModule g_modules[] = {
     {"dep.js", "export const value = 41;"},
     {"builtin:sdk", "export const version = 'ws-native-1';"},
     {"dyn.js", "export const x = 7;"},
-    {"loop.js", "for (;;) { }"},
+    {"loop.js", "let n = 0; for (;;) { n++; }"},
 };
 static const size_t g_module_count = sizeof(g_modules) / sizeof(g_modules[0]);
 
@@ -141,7 +141,7 @@ static int namespace_double(NAPIEnv env, NAPIValue namespace_value, const char *
     {
         return -1;
     }
-    return napi_get_value_double(value, out) == NAPIErrorOK ? 0 : -1;
+    return napi_get_value_double(env, value, out) == NAPIErrorOK ? 0 : -1;
 }
 
 // 取并清空异常文本，供断言模块名/错误信息。
@@ -251,7 +251,7 @@ static void test_dynamic_import(void)
     NAPIValue read_result = NULL;
     CHECK(NAPIRunScript(env, "globalThis.__dyn", "read-dyn", &read_result) == NAPIExceptionOK, "read __dyn");
     double dyn = 0;
-    CHECK(read_result == NULL || napi_get_value_double(read_result, &dyn) == NAPIErrorOK, "read __dyn number");
+    CHECK(read_result == NULL || napi_get_value_double(env, read_result, &dyn) == NAPIErrorOK, "read __dyn number");
     CHECK(dyn == 7, "dynamic import result");
     napi_close_handle_scope(env, read_scope);
 
@@ -304,7 +304,7 @@ static void test_interrupt_stops_dynamic_import(void)
     NAPIValue next_result = NULL;
     CHECK(NAPIRunScript(env, "1 + 1", "after-interrupt", &next_result) == NAPIExceptionOK, "next script runs");
     double two = 0;
-    CHECK(next_result == NULL || napi_get_value_double(next_result, &two) == NAPIErrorOK, "next result number");
+    CHECK(next_result == NULL || napi_get_value_double(env, next_result, &two) == NAPIErrorOK, "next result number");
     CHECK(two == 2, "next script value");
     napi_close_handle_scope(env, next_scope);
 
@@ -391,7 +391,7 @@ static void test_script_mode_unaffected(void)
     NAPIValue result = NULL;
     CHECK(NAPIRunScript(env, "1 + 1", "script-mode", &result) == NAPIExceptionOK, "script mode still works");
     double two = 0;
-    CHECK(result == NULL || napi_get_value_double(result, &two) == NAPIErrorOK, "script result number");
+    CHECK(result == NULL || napi_get_value_double(env, result, &two) == NAPIErrorOK, "script result number");
     CHECK(two == 2, "script result value");
     napi_close_handle_scope(env, scope);
 
