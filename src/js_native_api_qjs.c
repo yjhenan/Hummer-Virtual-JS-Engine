@@ -30,6 +30,15 @@
 #define JS_EVAL_FLAG_REJECT_TLA 0
 #endif
 
+// E10：含 JSX 的源码在 QuickJS 的箭头函数回溯解析里会先走一条错误路径，留下一个
+// pending SyntaxError；随后重解析成功、JS_Eval 返回模块。返回值不是异常时，这个
+// pending 异常只是解析器回溯的残留，不清掉会让下一次 eval 误报（设备上表现为
+// `</Text>` 处的 regexp 错误）。只在成功返回后调用。
+static void ws_clear_spurious_pending_exception(JSContext *ctx)
+{
+    JS_FreeValue(ctx, JS_GetException(ctx));
+}
+
 #ifndef SLIST_FOREACH_SAFE
 #define SLIST_FOREACH_SAFE(var, head, field, tvar)                                                                     \
     for ((var) = SLIST_FIRST((head)); (var) && ((tvar) = SLIST_NEXT((var), field), 1); (var) = (tvar))
@@ -1610,6 +1619,10 @@ NAPIExceptionStatus NAPIRunScript(NAPIEnv env, const char *script, const char *s
     // JSX 解析打开时与关闭时解析结果相同，桌面 QuickJS 自测已逐字节对拍。
     JSValue returnValue =
         JS_Eval(env->context, script, strlen(script), sourceUrl, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_JSX);
+    if (!JS_IsException(returnValue))
+    {
+        ws_clear_spurious_pending_exception(env->context);
+    }
     if (JS_IsException(returnValue))
     {
         // 异常时不 drain 作业队列：动态 import 等任务可能再抛异常，交给调用方处理即可。
@@ -1752,6 +1765,10 @@ NAPIExceptionStatus NAPIRunModule(NAPIEnv env, const char *source, const char *s
     JSValue module_func = JS_Eval(env->context, source, strlen(source), sourceUrl,
                                   JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_JSX |
                                       JS_EVAL_FLAG_REJECT_TLA);
+    if (!JS_IsException(module_func))
+    {
+        ws_clear_spurious_pending_exception(env->context);
+    }
     if (JS_IsException(module_func))
     {
         goto exceptionHandler;
@@ -2305,6 +2322,7 @@ static JSModuleDef *ws_module_loader(JSContext *ctx, const char *module_name, vo
     {
         return NULL;
     }
+    ws_clear_spurious_pending_exception(ctx);
     JSModuleDef *module = JS_VALUE_GET_PTR(module_func);
     // E10：这里不能调用 ws_set_import_meta_url。JS_GetImportMeta 会提前创建模块的
     // meta 对象；在 js_resolve_module 递归加载依赖期间调用它，父模块含 JSX 时会留下
