@@ -9,7 +9,7 @@
 # - MinGW-w64 gcc：只用来链接成 Windows 可执行文件，提供 msvcrt/启动文件（MINGW_GCC 可覆盖）
 # - sys/queue.h：NAPI 桥依赖；从 MSYS2 的 usr/include 复制到构建目录，避免把别的 MSYS 头
 #   （stdatomic.h、pthread.h）一起暴露给 zig 的 MinGW 目标（MSYS_INCLUDE 可覆盖）
-# - QuickJS 上游 3d5e064 加 patches/quickjs/*.patch：复制子模块到构建目录后打补丁，
+# - QuickJS 来自分叉仓 third_party/quickjs（ws 分支）：复制子模块到构建目录，
 #   不修改 third_party/quickjs 工作区
 #
 # 为什么不直接 zig cc 一步编译链接：本机 zig 发行版缺 generic-mingw 头目录，
@@ -32,7 +32,7 @@ rm -rf "$OUT"
 mkdir -p "$OUT/include/sys"
 cp "$MSYS_INCLUDE/sys/queue.h" "$OUT/include/sys/queue.h"
 
-# QuickJS 源码副本：上游子模块 + patches/quickjs
+# QuickJS 源码副本：分叉仓 ws 分支
 QJS="$OUT/quickjs-src"
 sh "$ROOT/tools/prepare-qjs-source.sh" "$QJS"
 

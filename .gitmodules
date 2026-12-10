@@ -6,7 +6,7 @@
 	url = git@github.com:facebook/hermes.git
 [submodule "third_party/quickjs"]
 	path = third_party/quickjs
-	url = git@github.com:bellard/quickjs.git
+	url = https://github.com/yjhenan/quickjs.git
 [submodule "third_party/react-native"]
 	path = third_party/react-native
 	url = git@github.com:facebook/react-native.git

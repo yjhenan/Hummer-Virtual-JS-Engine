@@ -6,7 +6,7 @@
 #   sh tools/prepare-qjs-source.sh .tooling/e10-qjs-src-v2
 #   sh tools/e10-jsx/build-desktop.sh [源码目录] [输出目录]
 #
-# 源码目录默认 .tooling/e10-qjs-src-v2（三个补丁都打好的副本）；
+# 源码目录默认 .tooling/e10-qjs-src-v2（分叉仓 e10-jsx 分支的源码副本）；
 # 输出目录默认 .tooling/e10-jsx，产物是 qjs.exe 与 compile-module.exe。
 # 编译器默认用 .tooling/zigcc（zig 0.17.1 的 x86_64-windows-gnu），可用
 # ZIG_CC 覆盖。

@@ -678,7 +678,7 @@ config("napi_build") {
 
 config("quickjs_build") {
     include_dirs = [
-        # 默认是上游子模块；打了 patches/quickjs 的构建副本由 qjs_src_dir 指定
+        # 默认是分叉仓子模块；构建副本由 qjs_src_dir 指定（prepare-qjs-source.sh 只复制源码）
         qjs_src_dir
     ]
     # TBD(ChasonTang): 是否可以干掉？

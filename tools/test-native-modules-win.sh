@@ -9,7 +9,7 @@
 # - zig 0.17+：只用来把 C 源码编成 COFF 目标文件（ZIG 环境变量可覆盖）
 # - MinGW-w64 gcc：只用来链接成 Windows 可执行文件，提供 msvcrt/启动文件（MINGW_GCC 可覆盖）
 # - sys/queue.h：NAPI 桥依赖；从 MSYS2 的 usr/include 复制到构建目录（MSYS_INCLUDE 可覆盖）
-# - QuickJS 上游 3d5e064 加 patches/quickjs/*.patch：复制子模块到构建目录后打补丁，
+# - QuickJS 来自分叉仓 third_party/quickjs（ws 分支）：复制子模块到构建目录，
 #   不修改 third_party/quickjs 工作区
 #
 # 运行：sh tools/test-native-modules-win.sh
@@ -32,7 +32,7 @@ rm -rf "$OUT"
 mkdir -p "$OUT/include/sys"
 cp "$MSYS_INCLUDE/sys/queue.h" "$OUT/include/sys/queue.h"
 
-# QuickJS 源码副本：上游子模块 + patches/quickjs
+# QuickJS 源码副本：分叉仓 ws 分支
 QJS="$OUT/quickjs-src"
 sh "$ROOT/tools/prepare-qjs-source.sh" "$QJS"
 
