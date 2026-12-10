@@ -7,9 +7,10 @@
 // 4. 动态 import()：模块求值作业被 processPendingTask 排空；
 // 5. 动态 import() 求值中死循环：中断请求后停止排空，NAPI 调用返回异常、下一次执行正常；
 // 6. 静态 import 找不到模块：异常信息带模块名；
-// 7. import.meta.url；
+// 7. import.meta.url（入口与被 import 的子模块各拿自己的模块名）；
 // 8. 现有脚本模式 NAPIRunScript 不受影响；
-// 9. 空参数返回 NAPICommonInvalidArg。
+// 9. 空参数返回 NAPICommonInvalidArg；
+// 10. 含括号包裹 JSX + map 箭头函数的模块不留下 pending 异常（E10 转正）。
 //
 // 构建与运行见 tools/test-native-modules-win.sh（Windows + zig cc）。
 // 这里只做最小验证，不替代 Android 设备上的验收。
@@ -49,6 +50,15 @@ static const struct TestModule g_modules[] = {
     {"builtin:sdk", "export const version = 'ws-native-1';"},
     {"dyn.js", "export const x = 7;"},
     {"loop.js", "let n = 0; for (;;) { n++; }"},
+    // E10 转正：被 import 的子模块也要拿到 import.meta.url。
+    {"meta-dep.js", "export default import.meta.url;"},
+    // E10 转正：括号包裹的 JSX + map 箭头函数曾让预扫描留下 pending SyntaxError；
+    // 这里靠“随后的普通模块仍能求值”证明残留已经不存在（引擎不再清 pending）。
+    {"jsx-arrow.js",
+     "function __wsJsx(tag, props, ...children) { return { tag: String(tag), children: children }; }\n"
+     "class View {}\nclass Text {}\n"
+     "const items = ['a', 'b'];\n"
+     "export default __wsJsx(View, null, items.map((item, i) => (<Text key={'t' + i}>{item}</Text>)));"},
 };
 static const size_t g_module_count = sizeof(g_modules) / sizeof(g_modules[0]);
 
@@ -342,6 +352,7 @@ static void test_import_meta(void)
     NAPIEnv env = NULL;
     CHECK(NAPICreateRuntime(&runtime) == NAPIErrorOK, "create runtime");
     CHECK(NAPICreateEnv(&env, runtime) == NAPIErrorOK, "create env");
+    CHECK(NAPISetModuleLoader(runtime, test_normalize, test_load, NULL) == NAPICommonOK, "set module loader");
 
     NAPIHandleScope scope;
     NAPIValue result = NULL;
@@ -351,6 +362,51 @@ static void test_import_meta(void)
     CHECK(result && namespace_string(env, result, "default", text, sizeof(text)) == 0, "read import.meta.url");
     CHECK(strcmp(text, "entry-meta.js") == 0, "import.meta.url value");
     napi_close_handle_scope(env, scope);
+
+    // E10 转正：被 import 的子模块拿到自己的模块名，而不是入口的 url。
+    NAPIHandleScope child_scope;
+    NAPIValue child_result = NULL;
+    status = run_module(env, "import url from 'meta-dep.js'; export default url;", "entry-import-meta.js",
+                        &child_result, &child_scope);
+    CHECK(status == NAPIExceptionOK, "run module importing import.meta.url child");
+    char child_text[128];
+    CHECK(child_result && namespace_string(env, child_result, "default", child_text, sizeof(child_text)) == 0,
+          "read child import.meta.url");
+    CHECK(strcmp(child_text, "meta-dep.js") == 0, "child import.meta.url value");
+    napi_close_handle_scope(env, child_scope);
+
+    free_runtime_with_env(runtime, env);
+}
+
+static void test_jsx_arrow_leaves_no_pending(void)
+{
+    printf("== test_jsx_arrow_leaves_no_pending\n");
+    NAPIRuntime runtime = NULL;
+    NAPIEnv env = NULL;
+    CHECK(NAPICreateRuntime(&runtime) == NAPIErrorOK, "create runtime");
+    CHECK(NAPICreateEnv(&env, runtime) == NAPIErrorOK, "create env");
+    CHECK(NAPISetModuleLoader(runtime, test_normalize, test_load, NULL) == NAPICommonOK, "set module loader");
+
+    NAPIHandleScope scope;
+    NAPIValue result = NULL;
+    NAPIExceptionStatus status =
+        run_module(env, "import tree from 'jsx-arrow.js'; export default Array.isArray(tree.children) ? 'ok' : 'bad';",
+                   "entry-jsx-arrow.js", &result, &scope);
+    CHECK(status == NAPIExceptionOK, "run JSX map/arrow child module");
+    char text[128];
+    CHECK(result && namespace_string(env, result, "default", text, sizeof(text)) == 0, "read JSX child default");
+    CHECK(strcmp(text, "ok") == 0, "JSX map/arrow child produced a tree");
+    napi_close_handle_scope(env, scope);
+
+    // 根因修复后引擎不再清理 pending：这一轮普通模块必须自己能成功。
+    NAPIHandleScope next_scope;
+    NAPIValue next_result = NULL;
+    status = run_module(env, "export default 40 + 2;", "entry-after-jsx.js", &next_result, &next_scope);
+    CHECK(status == NAPIExceptionOK, "module after JSX child still evaluates");
+    double value = 0;
+    CHECK(next_result && namespace_double(env, next_result, "default", &value) == 0, "read module after JSX");
+    CHECK(value == 42, "no pending exception leaked from JSX pre-scan");
+    napi_close_handle_scope(env, next_scope);
 
     free_runtime_with_env(runtime, env);
 }
@@ -415,6 +471,7 @@ int main(void)
     test_missing_module_error();
     test_module_top_level_throw();
     test_import_meta();
+    test_jsx_arrow_leaves_no_pending();
     test_script_mode_unaffected();
     test_invalid_args();
 

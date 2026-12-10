@@ -30,15 +30,6 @@
 #define JS_EVAL_FLAG_REJECT_TLA 0
 #endif
 
-// E10：含 JSX 的源码在 QuickJS 的箭头函数回溯解析里会先走一条错误路径，留下一个
-// pending SyntaxError；随后重解析成功、JS_Eval 返回模块。返回值不是异常时，这个
-// pending 异常只是解析器回溯的残留，不清掉会让下一次 eval 误报（设备上表现为
-// `</Text>` 处的 regexp 错误）。只在成功返回后调用。
-static void ws_clear_spurious_pending_exception(JSContext *ctx)
-{
-    JS_FreeValue(ctx, JS_GetException(ctx));
-}
-
 #ifndef SLIST_FOREACH_SAFE
 #define SLIST_FOREACH_SAFE(var, head, field, tvar)                                                                     \
     for ((var) = SLIST_FIRST((head)); (var) && ((tvar) = SLIST_NEXT((var), field), 1); (var) = (tvar))
@@ -1619,10 +1610,6 @@ NAPIExceptionStatus NAPIRunScript(NAPIEnv env, const char *script, const char *s
     // JSX 解析打开时与关闭时解析结果相同，桌面 QuickJS 自测已逐字节对拍。
     JSValue returnValue =
         JS_Eval(env->context, script, strlen(script), sourceUrl, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_JSX);
-    if (!JS_IsException(returnValue))
-    {
-        ws_clear_spurious_pending_exception(env->context);
-    }
     if (JS_IsException(returnValue))
     {
         // 异常时不 drain 作业队列：动态 import 等任务可能再抛异常，交给调用方处理即可。
@@ -1765,10 +1752,6 @@ NAPIExceptionStatus NAPIRunModule(NAPIEnv env, const char *source, const char *s
     JSValue module_func = JS_Eval(env->context, source, strlen(source), sourceUrl,
                                   JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_JSX |
                                       JS_EVAL_FLAG_REJECT_TLA);
-    if (!JS_IsException(module_func))
-    {
-        ws_clear_spurious_pending_exception(env->context);
-    }
     if (JS_IsException(module_func))
     {
         goto exceptionHandler;
@@ -2322,13 +2305,13 @@ static JSModuleDef *ws_module_loader(JSContext *ctx, const char *module_name, vo
     {
         return NULL;
     }
-    ws_clear_spurious_pending_exception(ctx);
     JSModuleDef *module = JS_VALUE_GET_PTR(module_func);
-    // E10：这里不能调用 ws_set_import_meta_url。JS_GetImportMeta 会提前创建模块的
-    // meta 对象；在 js_resolve_module 递归加载依赖期间调用它，父模块含 JSX 时会留下
-    // pending SyntaxError（设备上表现为在 `</Text>` 处报 regexp 错误，后续全局 eval
-    // 也一起失败）。入口模块的 import.meta.url 仍在 NAPIRunModule 里、编译完成后设置；
-    // 被 import 的模块暂不提供 url（现有作品与测试都只用到入口的 import.meta）。
+    // E10 转正：子模块也用模块名填 import.meta.url。之前这里不能调用，是因为
+    // QuickJS 的 JSX 预扫描会在父模块解析期间留下 pending SyntaxError，提前
+    // 创建 meta 会让这个残留变成加载失败；根因已在 e10-jsx 分叉修掉。加载器是
+    // 唯一能拿到“模块名 → 源码”对应关系的地方，编译成功后立刻设置，入口与
+    // 被 import 的模块值一致（都等于传给 JS_Eval 的 module_name/sourceUrl）。
+    ws_set_import_meta_url(ctx, module, module_name);
     // 模块已被 runtime 引用，释放这里的 JSValue 不会释放 module。
     JS_FreeValue(ctx, module_func);
     return module;

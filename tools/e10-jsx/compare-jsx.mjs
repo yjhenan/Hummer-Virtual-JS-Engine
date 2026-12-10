@@ -101,6 +101,19 @@ globalThis.result = <Comp.Inner key="c" />;`],
   ['entities', `globalThis.result = <Text key="t" title="a&amp;b">&lt;&gt;&amp;&nbsp;&#65;&#x42;</Text>;`],
   ['nested-expressions', `const items = ['a', 'b'], on = true;
 globalThis.result = <View key="v">{items.map((item, i) => <Text key={'t' + i}>{item}</Text>)}{on && <Text key="yes">yes</Text>}</View>;`],
+  // —— E10 转正前回归：预扫描跨 JSX（括号包裹的元素、map 箭头函数、
+  //    默认参数、嵌套、条件）不能留下 pending 异常，值要与 acorn 一致 ——
+  ['map-arrow-paren-body', `const items = ['a', 'b'];
+globalThis.result = <View key="v">{items.map((item, i) => (<Text key={'t' + i}>{item}</Text>))}</View>;`],
+  ['arrow-jsx-paren-body', `const f = (x) => (<Text>{x}</Text>);
+globalThis.result = f('z');`],
+  ['arrow-default-jsx', `const f = (a = (<Text>d</Text>)) => a;
+globalThis.result = f();`],
+  ['paren-nested-jsx', `globalThis.result = (<View key="v"><Text key="t"><Span key="s">x</Span></Text></View>);`],
+  ['conditional-paren-jsx', `const on = true;
+globalThis.result = on ? (<Text key="y">yes</Text>) : (<View key="n">no</View>);`],
+  ['map-arrow-conditional', `const items = [1, 0];
+globalThis.result = items.map((x) => (x ? <Text key={x}>y</Text> : <Span key={x}>n</Span>));`],
   ['function-component', `globalThis.result = <LabelRow key="fn" label="L" value="V">child</LabelRow>;`],
   ['nested-jsx-attr', `globalThis.result = <View key="v" icon=<Image key="i" src="x.svg" /> />;`],
   ['no-attrs-null', `globalThis.result = <View key="v"><Text>x</Text></View>;`],
@@ -223,8 +236,15 @@ function evalNative(source, mode, dir, name) {
   const file = path.join(dir, name + (mode === 'module' ? '.mjs' : '.js'));
   fs.writeFileSync(file, source, 'utf8');
   const r = runQjs(file, { jsx: true, tla: mode === 'module', module: mode === 'module' });
-  if (r.status === 0) return { ok: true, out: r.out };
-  return { ok: false, ...parseNativeError(r.err), stderr: r.err };
+  if (r.status !== 0) return { ok: false, ...parseNativeError(r.err), stderr: r.err };
+  // compile-module 在成功编译后检查 pending 异常；预扫描残留会以 PENDING 失败。
+  const pendingFile = path.join(dir, name + '.pending.js');
+  fs.writeFileSync(pendingFile, source, 'utf8');
+  const probe = cp.spawnSync(QJS_COMPILE, [pendingFile], { encoding: 'utf8', timeout: 30000 });
+  if (probe.status !== 0 && /(^|\n)PENDING /.test(probe.stderr || '')) {
+    return { ok: true, out: r.out, pending: (probe.stderr || '').trim() };
+  }
+  return { ok: true, out: r.out };
 }
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e10-jsx-'));
@@ -249,7 +269,10 @@ for (const [name, snippet, mode = 'script'] of CASES) {
 
   let isSame;
   let note = '';
-  if (acorn.ok && native.ok) {
+  if (native.ok && native.pending) {
+    isSame = false;
+    note = `原生残留 pending 异常 ${native.pending}`;
+  } else if (acorn.ok && native.ok) {
     isSame = acorn.out === native.out;
     if (!isSame) note = '值不同';
   } else if (!acorn.ok && !native.ok) {
@@ -267,7 +290,7 @@ for (const [name, snippet, mode = 'script'] of CASES) {
   } else {
     console.log(`DIFF  ${name}  [${mode}] ${note}`);
     console.log(`  acorn : ${acorn.ok ? 'ok  ' + acorn.out.slice(0, 160) : `${acorn.line}:${acorn.col}: ${acorn.message}`}`);
-    console.log(`  native: ${native.ok ? 'ok  ' + native.out.slice(0, 160) : `${native.line}:${native.col}: ${native.message}`}`);
+    console.log(`  native: ${native.ok ? (native.pending ? 'PENDING ' + native.pending : 'ok  ' + native.out.slice(0, 160)) : `${native.line}:${native.col}: ${native.message}`}`);
   }
   const colDiff = !acorn.ok && !native.ok && acorn.col !== native.col;
   const msgDiff = !acorn.ok && !native.ok && acorn.message !== native.message;

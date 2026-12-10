@@ -91,7 +91,20 @@ int main(int argc, char **argv)
         js_std_dump_error(ctx);
         ret = 1;
     } else {
-        printf("OK\n");
+        /* E10 转正回归：成功的编译不允许残留 pending 异常。JSX 预扫描
+           曾在括号包裹的 JSX、map 箭头函数上留下 SyntaxError，直到下一次
+           eval 才爆出来。这里直接把它变成失败的编译。 */
+        JSValue pending = JS_GetException(ctx);
+        if (!(JS_IsNull(pending) || JS_IsUninitialized(pending))) {
+            const char *pending_text = JS_ToCString(ctx, pending);
+            fprintf(stderr, "PENDING %s\n", pending_text ? pending_text : "?");
+            if (pending_text)
+                JS_FreeCString(ctx, pending_text);
+            ret = 1;
+        } else {
+            printf("OK\n");
+        }
+        JS_FreeValue(ctx, pending);
     }
     JS_FreeValue(ctx, val);
     JS_FreeContext(ctx);
