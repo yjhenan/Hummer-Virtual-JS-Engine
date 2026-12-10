@@ -2284,16 +2284,33 @@ static JSModuleDef *ws_module_loader(JSContext *ctx, const char *module_name, vo
     // E10：作者模块与内置 SDK 模块都经过这里。JSX 原生解析交给 QuickJS；顶层 await 在
     // 解析阶段拒绝——宿主不等待模块求值 Promise，放行会让“代码没跑”而不报错。
     // 内置 SDK/协议模块里没有顶层 await（只有注释提到），所以统一打开不会误伤。
-    JSValue module_func = JS_Eval(ctx, source, source_len, module_name,
+    //
+    // 重要：宿主的 load 回调（Hummer JNI）只保留一份源码缓冲区，递归加载子模块时会覆盖它。
+    // 父模块的 JS_Eval 仍在解析父源码，指针会因此失效（E10 设备上表现为 JSX 在
+    // “</Text>”处报 regexp 错误）。这里先把源码复制一份，保证父模块整个解析期间指针稳定。
+    char *source_copy = malloc(source_len + 1);
+    if (!source_copy)
+    {
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    memcpy(source_copy, source, source_len);
+    source_copy[source_len] = '\0';
+
+    JSValue module_func = JS_Eval(ctx, source_copy, source_len, module_name,
                                   JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_JSX |
                                       JS_EVAL_FLAG_REJECT_TLA);
+    free(source_copy);
     if (JS_IsException(module_func))
     {
         return NULL;
     }
     JSModuleDef *module = JS_VALUE_GET_PTR(module_func);
-    // import.meta 是可选能力；有就补一个 url。
-    ws_set_import_meta_url(ctx, module, module_name);
+    // E10：这里不能调用 ws_set_import_meta_url。JS_GetImportMeta 会提前创建模块的
+    // meta 对象；在 js_resolve_module 递归加载依赖期间调用它，父模块含 JSX 时会留下
+    // pending SyntaxError（设备上表现为在 `</Text>` 处报 regexp 错误，后续全局 eval
+    // 也一起失败）。入口模块的 import.meta.url 仍在 NAPIRunModule 里、编译完成后设置；
+    // 被 import 的模块暂不提供 url（现有作品与测试都只用到入口的 import.meta）。
     // 模块已被 runtime 引用，释放这里的 JSValue 不会释放 module。
     JS_FreeValue(ctx, module_func);
     return module;
