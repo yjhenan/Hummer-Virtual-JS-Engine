@@ -1,0 +1,783 @@
+From 86b6fe16cd425862078d1d834dde172a52e99222 Mon Sep 17 00:00:00 2001
+From: yjhenan <yjhenan@gmail.com>
+Date: Thu, 10 Dec 2026 11:15:13 +0800
+Subject: [PATCH] =?UTF-8?q?feat(qjs):=20JSX=20=E5=8E=9F=E7=94=9F=E8=A7=A3?=
+ =?UTF-8?q?=E6=9E=90=E8=A1=A5=E4=B8=81=EF=BC=8C=E9=BB=98=E8=AE=A4=E5=85=B3?=
+ =?UTF-8?q?=E9=97=AD=EF=BC=88E10=20=E5=AE=9E=E9=AA=8C=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+从 FrameOS/quickts 66e2847 抽出 JSX 部分（MIT）：元素降成
+FACTORY(tag, props, ...children)，片段用 FRAGMENT；工厂名与片段名
+默认改成宿主的 __wsJsx / __wsFragment，并可用 TS_JSX_FACTORY /
+TS_JSX_FRAGMENT 编译期覆盖。
+只在上游 3d5e064 上增加 JSX，不含 TypeScript/enum/时区。
+quickjs.c 与 quickjs.h 的改动由 CONFIG_QUICKJS_JSX 包住，不定义该宏时
+与上游行为一致；qjs/qjsc/模块加载器在宏打开时支持 .jsx 与 QJS_JSX=1。
+---
+ qjs.c          |   6 +
+ qjsc.c         |   6 +
+ quickjs-libc.c |   9 +-
+ quickjs.c      |  22 ++
+ quickjs.h      |  15 ++
+ quickts_jsx.h  | 610 +++++++++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 667 insertions(+), 1 deletion(-)
+ create mode 100644 quickts_jsx.h
+
+diff --git a/qjs.c b/qjs.c
+index 3ee6340..8a2c6ea 100644
+--- a/qjs.c
++++ b/qjs.c
+@@ -98,6 +98,12 @@ static int eval_file(JSContext *ctx, const char *filename, int module, int stric
+         if (strict)
+             eval_flags |= JS_EVAL_FLAG_STRICT;
+     }
++#ifdef CONFIG_QUICKJS_JSX
++    /* E10：.jsx 按扩展名打开；QJS_JSX=1 时对 .js 也打开，方便对照宿主源码。 */
++    eval_flags |= quickjs_jsx_eval_flags(filename);
++    if (getenv("QJS_JSX"))
++        eval_flags |= JS_EVAL_FLAG_JSX;
++#endif
+     ret = eval_buf(ctx, buf, buf_len, filename, eval_flags);
+     js_free(ctx, buf);
+     return ret;
+diff --git a/qjsc.c b/qjsc.c
+index e55ca61..ac45cc9 100644
+--- a/qjsc.c
++++ b/qjsc.c
+@@ -352,6 +352,12 @@ static void compile_file(JSContext *ctx, FILE *fo,
+         eval_flags |= JS_EVAL_TYPE_MODULE;
+     else
+         eval_flags |= JS_EVAL_TYPE_GLOBAL;
++#ifdef CONFIG_QUICKJS_JSX
++    /* E10：.jsx 按扩展名打开；QJSC_JSX=1 时对 .js 也打开。 */
++    eval_flags |= quickjs_jsx_eval_flags(filename);
++    if (getenv("QJSC_JSX"))
++        eval_flags |= JS_EVAL_FLAG_JSX;
++#endif
+     obj = JS_Eval(ctx, (const char *)buf, buf_len, filename, eval_flags);
+     if (JS_IsException(obj)) {
+         js_std_dump_error(ctx);
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index 26e9683..12106c8 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -718,9 +718,16 @@ JSModuleDef *js_module_loader(JSContext *ctx,
+                 return NULL;
+         } else {
+             JSValue func_val;
++            int eval_flags = JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY;
++#ifdef CONFIG_QUICKJS_JSX
++            /* E10：import 进来的 .jsx 用 JSX；QJS_JSX=1 时对 .js 也打开。 */
++            eval_flags |= quickjs_jsx_eval_flags(module_name);
++            if (getenv("QJS_JSX"))
++                eval_flags |= JS_EVAL_FLAG_JSX;
++#endif
+             /* compile the module */
+             func_val = JS_Eval(ctx, (char *)buf, buf_len, module_name,
+-                               JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
++                               eval_flags);
+             js_free(ctx, buf);
+             if (JS_IsException(func_val))
+                 return NULL;
+diff --git a/quickjs.c b/quickjs.c
+index fa5a7a9..5abcf9f 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -22029,6 +22029,9 @@ typedef struct JSParseState {
+     BOOL is_module; /* parsing a module */
+     BOOL allow_html_comments;
+     BOOL ext_json; /* JSON parsing: true if accepting JSON superset */
++#ifdef CONFIG_QUICKJS_JSX
++    BOOL jsx; /* E10：把 JSX 元素降成工厂调用 */
++#endif
+     GetLineColCache get_line_col_cache;
+ } JSParseState;
+ 
+@@ -24639,6 +24642,11 @@ static __exception int js_parse_seek_token(JSParseState *s, const JSParsePos *sp
+     return next_token(s);
+ }
+ 
++#ifdef CONFIG_QUICKJS_JSX
++/* E10：JSX 解析。头文件依赖上面的 tokenizer 与 emit_* 函数，所以放在这里。 */
++#include "quickts_jsx.h"
++#endif
++
+ /* return TRUE if a regexp literal is allowed after this token */
+ static BOOL is_regexp_allowed(int tok)
+ {
+@@ -26975,7 +26983,18 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
+             emit_op(s, OP_import);
+         }
+         break;
++#ifdef CONFIG_QUICKJS_JSX
++    case '<':
++        if (!s->jsx)
++            goto unexpected_token;
++        if (ts_parse_jsx(s))
++            return -1;
++        break;
++    default:
++    unexpected_token:
++#else
+     default:
++#endif
+         return js_parse_error(s, "unexpected token in expression: '%.*s'",
+                               (int)(s->buf_ptr - s->token.ptr), s->token.ptr);
+     }
+@@ -37082,6 +37101,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
+     JSModuleDef *m;
+ 
+     js_parse_init(ctx, s, input, input_len, filename);
++#ifdef CONFIG_QUICKJS_JSX
++    s->jsx = (flags & JS_EVAL_FLAG_JSX) != 0;
++#endif
+     skip_shebang(&s->buf_ptr, s->buf_end);
+ 
+     eval_type = flags & JS_EVAL_TYPE_MASK;
+diff --git a/quickjs.h b/quickjs.h
+index 476d735..fbd601a 100644
+--- a/quickjs.h
++++ b/quickjs.h
+@@ -345,6 +345,21 @@ static inline JSValue __JS_NewShortBigInt(JSContext *ctx, int64_t d)
+ /* allow top-level await in normal script. JS_Eval() returns a
+    promise. Only allowed with JS_EVAL_TYPE_GLOBAL */
+ #define JS_EVAL_FLAG_ASYNC (1 << 7)
++/* E10 实验：把 JSX 元素降成工厂调用（FrameOS/quickts，MIT）。
++   只有 quickjs.c 用 -DCONFIG_QUICKJS_JSX 编译时才生效；不定义该宏时
++   这个位没有代码读取，行为与上游一致。 */
++#define JS_EVAL_FLAG_JSX (1 << 9)
++#ifdef CONFIG_QUICKJS_JSX
++/* E10：按扩展名推断 JSX。宿主用 .js，运行时由 CLI/模块加载器另开
++   QJS_JSX=1 强制打开；.tsx 需要 TS，本次不启用。 */
++static inline int quickjs_jsx_eval_flags(const char *filename)
++{
++    size_t n = filename ? strlen(filename) : 0;
++    if (n >= 4 && !memcmp(filename + n - 4, ".jsx", 4))
++        return JS_EVAL_FLAG_JSX;
++    return 0;
++}
++#endif
+ 
+ typedef JSValue JSCFunction(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+ typedef JSValue JSCFunctionMagic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+diff --git a/quickts_jsx.h b/quickts_jsx.h
+new file mode 100644
+index 0000000..e6f574f
+--- /dev/null
++++ b/quickts_jsx.h
+@@ -0,0 +1,610 @@
++/*
++ * E10 实验：把 FrameOS/quickts 的 JSX 部分单独抽出来，加到上游 QuickJS
++ * 2026-06-04（3d5e064）上。来源与许可：
++ *
++ *   https://github.com/FrameOS/quickts
++ *   commit 66e284795ebfafcbdb26efa212370bcf509e3317（2026-11-07）
++ *   MIT，Copyright (c) 2017-2021 Fabrice Bellard / Charlie Gordon（见 LICENSE）
++ *
++ * 这里只保留 JSX，不含 TypeScript 解析、enum、时区等 quickts 的其他改动。
++ * 整个文件由 quickjs.c 在 js_parse_seek_token() 之后、CONFIG_QUICKJS_JSX
++ * 打开时包含；不定义该宏时 quickjs.c 的行为与上游完全一致。
++ *
++ *   <tag a={x} b="y" flag>{child}text</tag>
++ *     ->  FACTORY("tag", {"a": x, "b": "y", "flag": true}, child, "text")
++ *   <>a</>
++ *     ->  FACTORY(FRAGMENT, null, "a")
++ *
++ * 工厂收到 (tag, props 或 null, ...children)；名字是编译期宏。这里把默认值
++ * 改成宿主用的 __wsJsx / __wsFragment（quickts 原值是 __frameosJsx /
++ * __frameosFragment），其他宿主仍可用 -DTS_JSX_FACTORY 与
++ * -DTS_JSX_FRAGMENT 覆盖。
++ *
++ * JSX 子节点不是 JavaScript token，所以这里直接扫描原始源码字节；每遇到
++ * 一个 {…} 就把控制权交回真正的 tokenizer：把 s->buf_ptr 指向 '{' 之后的
++ * 字节，调用 next_token()，让 js_parse_assign_expr() 生成值，再从
++ * s->buf_ptr（停在 '}' 之后）继续原始扫描。这样不需要第二套 tokenizer。
++ *
++ * 与 quickts 原文件的差别：删掉了元素上的 TypeScript 类型实参分支
++ * （quickts_jsx_skip_type_args），因为本次不启用 TS；其余逻辑保持原样。
++ */
++
++#ifndef TS_JSX_FACTORY
++#define TS_JSX_FACTORY  "__wsJsx"
++#endif
++#ifndef TS_JSX_FRAGMENT
++#define TS_JSX_FRAGMENT "__wsFragment"
++#endif
++
++#define TS_JSX_MAX_DEPTH 32
++
++static __exception int js_parse_assign_expr(JSParseState *s);
++
++/* 下面两个 helper 在 quickts 里属于 quickts_enum.h；JSX 只用到这两个，
++   为避免把 enum 一起带进来，这里单独保留。 */
++static __exception int ts_emit_string(JSParseState *s, const char *str, size_t len)
++{
++    JSValue v = JS_NewStringLen(s->ctx, str, len);
++    int ret;
++
++    if (JS_IsException(v))
++        return -1;
++    ret = emit_push_const(s, v, TRUE);
++    JS_FreeValue(s->ctx, v);
++    return ret;
++}
++
++static void ts_emit_get_var(JSParseState *s, JSAtom name)
++{
++    emit_op(s, OP_scope_get_var);
++    emit_atom(s, name);
++    emit_u16(s, s->cur_func->scope_level);
++}
++
++typedef struct {
++    char *buf;
++    size_t len;
++    size_t size;
++    BOOL failed;
++} TSBuf;
++
++static void ts_buf_init(TSBuf *b)
++{
++    b->buf = NULL;
++    b->len = 0;
++    b->size = 0;
++    b->failed = FALSE;
++}
++
++static void ts_buf_free(JSContext *ctx, TSBuf *b)
++{
++    js_free(ctx, b->buf);
++    b->buf = NULL;
++}
++
++static void ts_buf_putc(JSContext *ctx, TSBuf *b, int c)
++{
++    if (b->failed)
++        return;
++    if (b->len + 1 > b->size) {
++        size_t size = b->size ? b->size * 2 : 64;
++        char *buf = js_realloc(ctx, b->buf, size);
++        if (!buf) {
++            b->failed = TRUE;
++            return;
++        }
++        b->buf = buf;
++        b->size = size;
++    }
++    b->buf[b->len++] = (char)c;
++}
++
++static void ts_buf_put(JSContext *ctx, TSBuf *b, const char *s, size_t n)
++{
++    size_t i;
++    for (i = 0; i < n; i++)
++        ts_buf_putc(ctx, b, s[i]);
++}
++
++static void ts_buf_put_utf8(JSContext *ctx, TSBuf *b, uint32_t c)
++{
++    if (c < 0x80) {
++        ts_buf_putc(ctx, b, c);
++    } else if (c < 0x800) {
++        ts_buf_putc(ctx, b, 0xc0 | (c >> 6));
++        ts_buf_putc(ctx, b, 0x80 | (c & 0x3f));
++    } else if (c < 0x10000) {
++        ts_buf_putc(ctx, b, 0xe0 | (c >> 12));
++        ts_buf_putc(ctx, b, 0x80 | ((c >> 6) & 0x3f));
++        ts_buf_putc(ctx, b, 0x80 | (c & 0x3f));
++    } else {
++        ts_buf_putc(ctx, b, 0xf0 | (c >> 18));
++        ts_buf_putc(ctx, b, 0x80 | ((c >> 12) & 0x3f));
++        ts_buf_putc(ctx, b, 0x80 | ((c >> 6) & 0x3f));
++        ts_buf_putc(ctx, b, 0x80 | (c & 0x3f));
++    }
++}
++
++/* JSX 扫描跑在 tokenizer 前面，s->token 是旧的；错误位置直接按原始指针报。 */
++#define ts_jsx_error(s, p, msg) js_parse_error_pos(s, p, "%s", msg)
++
++static BOOL ts_jsx_space(int c)
++{
++    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
++}
++
++/* 标签内部 // 与块注释按注释处理，不算文本。 */
++static const uint8_t *ts_jsx_skip_space(const uint8_t *p, const uint8_t *end)
++{
++    for (;;) {
++        while (p < end && ts_jsx_space(*p))
++            p++;
++        if (p + 1 < end && p[0] == '/' && p[1] == '/') {
++            p += 2;
++            while (p < end && *p != '\n')
++                p++;
++            continue;
++        }
++        if (p + 1 < end && p[0] == '/' && p[1] == '*') {
++            p += 2;
++            while (p + 1 < end && !(p[0] == '*' && p[1] == '/'))
++                p++;
++            p = (p + 1 < end) ? p + 2 : end;
++            continue;
++        }
++        return p;
++    }
++}
++
++static BOOL ts_jsx_name_char(int c)
++{
++    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++        (c >= '0' && c <= '9') || c == '_' || c == '$' ||
++        c == '-' || c == ':' || c == '.';
++}
++
++/* 支持 &amp; &lt; &gt; &quot; &apos; &nbsp; &#NN; &#xHH;；其余实体原样保留。 */
++static void ts_jsx_entities(JSContext *ctx, TSBuf *out, const char *in, size_t len)
++{
++    size_t i = 0;
++
++    while (i < len) {
++        size_t semi;
++        size_t elen;
++        const char *e;
++
++        if (in[i] != '&') {
++            ts_buf_putc(ctx, out, in[i]);
++            i++;
++            continue;
++        }
++        for (semi = i + 1; semi < len && in[semi] != ';'; semi++)
++            continue;
++        if (semi >= len) {
++            ts_buf_putc(ctx, out, in[i]);
++            i++;
++            continue;
++        }
++        e = in + i + 1;
++        elen = semi - i - 1;
++        if (elen == 3 && !memcmp(e, "amp", 3)) {
++            ts_buf_putc(ctx, out, '&');
++        } else if (elen == 2 && !memcmp(e, "lt", 2)) {
++            ts_buf_putc(ctx, out, '<');
++        } else if (elen == 2 && !memcmp(e, "gt", 2)) {
++            ts_buf_putc(ctx, out, '>');
++        } else if (elen == 4 && !memcmp(e, "quot", 4)) {
++            ts_buf_putc(ctx, out, '"');
++        } else if (elen == 4 && !memcmp(e, "apos", 4)) {
++            ts_buf_putc(ctx, out, '\'');
++        } else if (elen == 4 && !memcmp(e, "nbsp", 4)) {
++            ts_buf_putc(ctx, out, ' ');
++        } else if (elen >= 2 && e[0] == '#') {
++            uint32_t v = 0;
++            size_t k = 1;
++            int base = 10;
++            BOOL ok = TRUE;
++            if (e[1] == 'x' || e[1] == 'X') {
++                base = 16;
++                k = 2;
++            }
++            if (k >= elen)
++                ok = FALSE;
++            for (; k < elen && ok; k++) {
++                int d = e[k];
++                if (d >= '0' && d <= '9')
++                    d -= '0';
++                else if (base == 16 && d >= 'a' && d <= 'f')
++                    d = d - 'a' + 10;
++                else if (base == 16 && d >= 'A' && d <= 'F')
++                    d = d - 'A' + 10;
++                else
++                    ok = FALSE;
++                if (ok)
++                    v = v * base + d;
++                if (v > 0x10ffff)
++                    ok = FALSE;
++            }
++            if (ok)
++                ts_buf_put_utf8(ctx, out, v);
++            else
++                ts_buf_put(ctx, out, in + i, semi - i + 1);
++        } else {
++            ts_buf_put(ctx, out, in + i, semi - i + 1);
++        }
++        i = semi + 1;
++    }
++}
++
++/* JSX 文本，按 TypeScript 与 Babel 的规则读取：碰到换行的空白去掉，只有
++   空白的行去掉，剩下的行在解实体前用一个空格连接。不含换行的空白保留：
++   `{n} items` 保留 " items"，`<b>a</b> <b>c</b>` 保留两者之间的 " "，
++   `<a> x </a>` 就是 " x "。 */
++static void ts_jsx_text(JSContext *ctx, TSBuf *out, const char *in, size_t len)
++{
++    TSBuf raw;
++    size_t i;
++    /* 本行第一个非空白的位置；换行后还没遇到非空白时 have_first 为假。
++       第一行从 0 开始，因此它的前导空白保留。 */
++    BOOL have_first = TRUE;
++    size_t first = 0;
++    BOOL have_last = FALSE; /* 之前是否见过非空白 */
++    size_t last = 0;
++    BOOL joined = FALSE;
++
++    ts_buf_init(&raw);
++    for (i = 0; i < len; i++) {
++        int c = (uint8_t)in[i];
++        if (c == '\n' || c == '\r') {
++            if (have_first && have_last) {
++                if (joined)
++                    ts_buf_putc(ctx, &raw, ' ');
++                ts_buf_put(ctx, &raw, in + first, last - first + 1);
++                joined = TRUE;
++            }
++            have_first = FALSE;
++        } else if (!ts_jsx_space(c)) {
++            last = i;
++            have_last = TRUE;
++            if (!have_first) {
++                first = i;
++                have_first = TRUE;
++            }
++        }
++    }
++    /* 最后一行保留尾部空白；换行后什么都没有的最后一行从未设置 first。
++       完全没有换行的一段整体保留，即使全是空格。 */
++    if (have_first) {
++        if (joined)
++            ts_buf_putc(ctx, &raw, ' ');
++        ts_buf_put(ctx, &raw, in + first, len - first);
++    }
++    if (!raw.failed && raw.len > 0)
++        ts_jsx_entities(ctx, out, raw.buf, raw.len);
++    if (raw.failed)
++        out->failed = TRUE;
++    ts_buf_free(ctx, &raw);
++}
++
++static __exception int ts_jsx_emit_buf(JSParseState *s, TSBuf *b)
++{
++    if (b->failed)
++        return -1;
++    return ts_emit_string(s, b->buf ? b->buf : "", b->len);
++}
++
++/* 把 *pp 处的字节（必须是 '{'）交给真正的解析器，生成一个赋值表达式，
++   再从 '}' 之后继续原始扫描。大括号里只有空白/注释时把 *pempty 置为真。 */
++static __exception int ts_jsx_embedded_expr(JSParseState *s, const uint8_t **pp,
++                                            BOOL *pempty, BOOL allow_spread)
++{
++    s->buf_ptr = *pp + 1;
++    if (next_token(s))
++        return -1;
++    if (s->token.val == '}') {
++        *pempty = TRUE;
++        *pp = s->buf_ptr;
++        return 0;
++    }
++    if (allow_spread && s->token.val == TOK_ELLIPSIS) {
++        if (next_token(s))
++            return -1;
++    }
++    if (js_parse_assign_expr(s))
++        return -1;
++    if (s->token.val != '}')
++        return js_parse_error(s, "expecting '}' in JSX expression");
++    *pempty = FALSE;
++    *pp = s->buf_ptr;
++    return 0;
++}
++
++static __exception int ts_jsx_element(JSParseState *s, const uint8_t **pp,
++                                      int depth);
++
++/* 子节点，直到匹配的闭合标签。每个子节点在栈上留一个值；返回个数，失败返回 -1。 */
++static int ts_jsx_children(JSParseState *s, const uint8_t **pp,
++                           const char *name, size_t name_len, int depth)
++{
++    const uint8_t *p = *pp;
++    const uint8_t *end = s->buf_end;
++    int count = 0;
++
++    for (;;) {
++        if (p >= end)
++            return ts_jsx_error(s, p, "unterminated JSX element");
++        if (p[0] == '<' && p + 1 < end && p[1] == '/') {
++            const uint8_t *q = p + 2;
++            const uint8_t *nstart = q;
++            while (q < end && ts_jsx_name_char(*q))
++                q++;
++            if (name_len != (size_t)(q - nstart) ||
++                (name_len && memcmp(nstart, name, name_len) != 0))
++                return ts_jsx_error(s, p, "mismatched JSX closing tag");
++            q = ts_jsx_skip_space(q, end);
++            if (q >= end || *q != '>')
++                return ts_jsx_error(s, q, "expecting '>' in JSX closing tag");
++            *pp = q + 1;
++            return count;
++        }
++        if (p[0] == '<') {
++            if (ts_jsx_element(s, &p, depth + 1))
++                return -1;
++            count++;
++            continue;
++        }
++        if (p[0] == '{') {
++            BOOL empty;
++            if (ts_jsx_embedded_expr(s, &p, &empty, FALSE))
++                return -1;
++            if (!empty)
++                count++;
++            continue;
++        }
++        {
++            const uint8_t *start = p;
++            TSBuf text;
++            int ret;
++            while (p < end && *p != '<' && *p != '{')
++                p++;
++            ts_buf_init(&text);
++            ts_jsx_text(s->ctx, &text, (const char *)start, p - start);
++            if (text.failed) {
++                ts_buf_free(s->ctx, &text);
++                return -1;
++            }
++            if (text.len == 0) {
++                ts_buf_free(s->ctx, &text);
++                continue;
++            }
++            ret = ts_jsx_emit_buf(s, &text);
++            ts_buf_free(s->ctx, &text);
++            if (ret)
++                return -1;
++            count++;
++        }
++    }
++}
++
++/* 属性，在栈上留一个值：props 对象，或 null（没有属性时）。 */
++static __exception int ts_jsx_props(JSParseState *s, const uint8_t **pp, int depth)
++{
++    const uint8_t *p = *pp;
++    const uint8_t *end = s->buf_end;
++    BOOL any;
++
++    p = ts_jsx_skip_space(p, end);
++    any = (p < end && *p != '>' && *p != '/');
++    if (!any) {
++        emit_op(s, OP_null);
++        *pp = p;
++        return 0;
++    }
++    emit_op(s, OP_object);
++
++    for (;;) {
++        p = ts_jsx_skip_space(p, end);
++        if (p >= end)
++            return ts_jsx_error(s, p, "unterminated JSX attributes");
++        if (*p == '>' || *p == '/')
++            break;
++        if (*p == '{') {
++            /* {...spread} */
++            BOOL empty;
++            if (ts_jsx_embedded_expr(s, &p, &empty, TRUE))
++                return -1;
++            if (!empty) {
++                emit_op(s, OP_null);        /* 占位 excludeList */
++                emit_op(s, OP_copy_data_properties);
++                emit_u8(s, 2 | (1 << 2) | (0 << 5));
++                emit_op(s, OP_drop);        /* excludeList */
++                emit_op(s, OP_drop);        /* source */
++            }
++            continue;
++        }
++        {
++            const uint8_t *nstart = p;
++            JSAtom name;
++            int ret;
++            while (p < end && ts_jsx_name_char(*p))
++                p++;
++            if (p == nstart)
++                return ts_jsx_error(s, p, "invalid JSX attribute name");
++            name = JS_NewAtomLen(s->ctx, (const char *)nstart, p - nstart);
++            if (name == JS_ATOM_NULL)
++                return -1;
++            p = ts_jsx_skip_space(p, end);
++            if (p >= end || *p != '=') {
++                emit_op(s, OP_push_true);        /* 无值属性 */
++            } else {
++                p++;
++                p = ts_jsx_skip_space(p, end);
++                if (p < end && (*p == '"' || *p == '\'')) {
++                    int quote = *p++;
++                    const uint8_t *vstart = p;
++                    TSBuf val;
++                    while (p < end && *p != quote)
++                        p++;
++                    if (p >= end) {
++                        JS_FreeAtom(s->ctx, name);
++                        return ts_jsx_error(s, p, "unterminated JSX attribute");
++                    }
++                    ts_buf_init(&val);
++                    ts_jsx_entities(s->ctx, &val, (const char *)vstart, p - vstart);
++                    p++;                    /* 跳过收尾引号 */
++                    ret = ts_jsx_emit_buf(s, &val);
++                    ts_buf_free(s->ctx, &val);
++                    if (ret) {
++                        JS_FreeAtom(s->ctx, name);
++                        return -1;
++                    }
++                } else if (p < end && *p == '{') {
++                    BOOL empty;
++                    if (ts_jsx_embedded_expr(s, &p, &empty, FALSE)) {
++                        JS_FreeAtom(s->ctx, name);
++                        return -1;
++                    }
++                    if (empty)
++                        emit_op(s, OP_push_true);
++                } else if (p < end && *p == '<') {
++                    if (ts_jsx_element(s, &p, depth + 1)) {
++                        JS_FreeAtom(s->ctx, name);
++                        return -1;
++                    }
++                } else {
++                    JS_FreeAtom(s->ctx, name);
++                    return ts_jsx_error(s, p, "invalid JSX attribute value");
++                }
++            }
++            emit_op(s, OP_define_field);
++            emit_atom(s, name);
++            JS_FreeAtom(s->ctx, name);
++        }
++    }
++    *pp = p;
++    return 0;
++}
++
++/* 标签名：首字母小写，或含有 '-'、':' 的，是字符串；其余是表达式
++   （`Foo`、`Foo.Bar.Baz`）。注意这会把 `<ui.Card>` 也当成字符串，
++   与宿主现有语义（成员表达式）不同，见 E10 文档的差异表。 */
++static __exception int ts_jsx_emit_tag(JSParseState *s, const char *name, size_t len)
++{
++    size_t i;
++    BOOL as_string;
++
++    if (len == 0)
++        return ts_emit_string(s, "", 0);
++    as_string = (name[0] >= 'a' && name[0] <= 'z');
++    for (i = 0; i < len && !as_string; i++)
++        if (name[i] == '-' || name[i] == ':')
++            as_string = TRUE;
++    if (as_string)
++        return ts_emit_string(s, name, len);
++
++    /* `Foo` 或 `Foo.Bar.Baz`：逐段取变量/字段 */
++    {
++        size_t start = 0, k = 0;
++        JSAtom atom;
++        while (k <= len) {
++            if (k == len || name[k] == '.') {
++                atom = JS_NewAtomLen(s->ctx, name + start, k - start);
++                if (atom == JS_ATOM_NULL)
++                    return -1;
++                if (start == 0) {
++                    ts_emit_get_var(s, atom);
++                } else {
++                    emit_op(s, OP_get_field);
++                    emit_atom(s, atom);
++                }
++                JS_FreeAtom(s->ctx, atom);
++                start = k + 1;
++            }
++            k++;
++        }
++    }
++    return 0;
++}
++
++/* *pp 指向 '<'。生成 FACTORY(tag, props, ...children)，并把 *pp 移到元素之后。 */
++static __exception int ts_jsx_element(JSParseState *s, const uint8_t **pp,
++                                      int depth)
++{
++    const uint8_t *p = *pp;
++    const uint8_t *end = s->buf_end;
++    JSAtom factory;
++    const uint8_t *nstart;
++    size_t name_len;
++    int children, argc = 2;
++
++    if (depth > TS_JSX_MAX_DEPTH)
++        return ts_jsx_error(s, p, "JSX nested too deeply");
++    if (p >= end || *p != '<')
++        return ts_jsx_error(s, p, "expecting JSX element");
++    p++;
++
++    factory = JS_NewAtom(s->ctx, TS_JSX_FACTORY);
++    if (factory == JS_ATOM_NULL)
++        return -1;
++    ts_emit_get_var(s, factory);
++    JS_FreeAtom(s->ctx, factory);
++
++    if (p < end && *p == '>') {
++        /* <>...</> */
++        JSAtom fragment = JS_NewAtom(s->ctx, TS_JSX_FRAGMENT);
++        if (fragment == JS_ATOM_NULL)
++            return -1;
++        ts_emit_get_var(s, fragment);
++        JS_FreeAtom(s->ctx, fragment);
++        emit_op(s, OP_null);
++        p++;
++        children = ts_jsx_children(s, &p, NULL, 0, depth);
++        if (children < 0)
++            return -1;
++        argc += children;
++        goto emit_call;
++    }
++
++    nstart = p;
++    while (p < end && ts_jsx_name_char(*p))
++        p++;
++    name_len = p - nstart;
++    if (name_len == 0)
++        return ts_jsx_error(s, p, "invalid JSX tag name");
++    if (ts_jsx_emit_tag(s, (const char *)nstart, name_len))
++        return -1;
++
++    if (ts_jsx_props(s, &p, depth))
++        return -1;
++
++    if (p + 1 < end && p[0] == '/' && p[1] == '>') {
++        p += 2;
++        goto emit_call;
++    }
++    if (p >= end || *p != '>')
++        return ts_jsx_error(s, p, "expecting '>' in JSX element");
++    p++;
++    children = ts_jsx_children(s, &p, (const char *)nstart, name_len, depth);
++    if (children < 0)
++        return -1;
++    argc += children;
++
++ emit_call:
++    if (argc > 65535)
++        return ts_jsx_error(s, p, "too many JSX children");
++    emit_op(s, OP_call);
++    emit_u16(s, argc);
++    *pp = p;
++    return 0;
++}
++
++/* js_parse_postfix_expr 的入口：当前 token 是 '<' 且 JSX 已启用，开始一个元素。 */
++static __exception int ts_parse_jsx(JSParseState *s)
++{
++    const uint8_t *p = s->token.ptr;
++
++    if (ts_jsx_element(s, &p, 0))
++        return -1;
++    s->buf_ptr = p;
++    return next_token(s);
++}
+-- 
+2.45.1.windows.1
+
