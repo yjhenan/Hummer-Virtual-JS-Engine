@@ -11,8 +11,11 @@
 #
 # 版本与依赖：
 # - NDK 28.2（默认 D:/Tools/android/sdk/ndk/28.2.13676358，可用 NDK 环境变量覆盖）
-# - QuickJS 来自分叉仓 third_party/quickjs（ws 分支，含上游 3d5e064 与 T58 r7 中断改动）：
+# - QuickJS 来自分叉仓 third_party/quickjs（分支决定内容：ws 是上游 3d5e064 + T58 r7
+#   中断改动；e10-jsx 再加原生 JSX 与拒绝顶层 await）：
 #   构建时把子模块复制到 napi/quickjs-src，不修改子模块工作区
+# - E10 实验构件定义 CONFIG_QUICKJS_JSX，打开 QuickJS 分叉里的 JSX 解析；
+#   普通 JS 解析结果不变，宏只多编入 JSX 分支。
 # - CONFIG_VERSION 与 QuickJS 版本保持一致，升级时同步修改
 #
 # 16 KB 页：-Wl,-z,max-page-size=16384 与 -Wl,-z,common-page-size=16384 对四个 ABI 都加，
@@ -32,13 +35,15 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 cp -R "$ROOT/include" "$OUT/include"
 
-# QuickJS 源码副本：分叉仓 ws 分支；产物目录里的副本不进入压缩包
+# QuickJS 源码副本：分叉仓当前子模块分支；产物目录里的副本不进入压缩包
 QJS="$OUT/quickjs-src"
 sh "$ROOT/tools/prepare-qjs-source.sh" "$QJS"
 
-# 公共编译选项：对齐 GN 的 quickjs_build / napi_build 配置
+# 公共编译选项：对齐 GN 的 quickjs_build / napi_build 配置。
+# CONFIG_QUICKJS_JSX 是 E10 实验的开关：只有定义它，quickjs.c 才编入原生 JSX 解析；
+# 引擎桥的 JS_EVAL_FLAG_JSX 在未定义时不起作用。
 CFLAGS_COMMON="-Os -DNDEBUG -fPIC -funwind-tables -fstack-protector-strong \
--fdata-sections -ffunction-sections -funsigned-char \
+-fdata-sections -ffunction-sections -funsigned-char -DCONFIG_QUICKJS_JSX \
 -DCONFIG_VERSION=\"2026-06-04\" -I$ROOT/include -I$QJS"
 
 SOURCES="$QJS/quickjs.c $QJS/dtoa.c $QJS/cutils.c $QJS/libunicode.c $QJS/libregexp.c \

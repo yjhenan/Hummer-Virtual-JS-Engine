@@ -32,12 +32,14 @@ rm -rf "$OUT"
 mkdir -p "$OUT/include/sys"
 cp "$MSYS_INCLUDE/sys/queue.h" "$OUT/include/sys/queue.h"
 
-# QuickJS 源码副本：分叉仓 ws 分支
+# QuickJS 源码副本：分叉仓当前子模块分支
 QJS="$OUT/quickjs-src"
 sh "$ROOT/tools/prepare-qjs-source.sh" "$QJS"
 
-# 与 build-qjs-win.sh 使用同一版本号；宿主机不做 16 KB 对齐
+# 与 build-qjs-win.sh 使用同一版本号；宿主机不做 16 KB 对齐。
+# E10：打开 CONFIG_QUICKJS_JSX，与 Android e10 构件保持同一套编译宏。
 CFLAGS="-fno-sanitize=all -target x86_64-windows-gnu -O1 -g -DNDEBUG \
+-DCONFIG_QUICKJS_JSX \
 -DCONFIG_VERSION=\"2026-06-04\" -I$ROOT/include -I$QJS -I$OUT/include"
 
 SOURCES="$QJS/quickjs.c $QJS/dtoa.c $QJS/cutils.c $QJS/libunicode.c $QJS/libregexp.c \

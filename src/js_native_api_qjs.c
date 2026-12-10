@@ -19,6 +19,17 @@
 
 #include <limits.h>
 
+// E10 实验（ADR-0047）：QuickJS 分叉仓 e10-jsx 分支提供这两个 flag；用 ws 分支的
+// QuickJS 构建时头文件里没有它们，定义为 0 后行为与改动前完全一致，方便本分支的
+// 引擎源码仍能在 ws 上编译和跑宿主机测试。e10 构建由 build-qjs-win.sh 加
+// -DCONFIG_QUICKJS_JSX 真正打开 JSX 解析。
+#ifndef JS_EVAL_FLAG_JSX
+#define JS_EVAL_FLAG_JSX 0
+#endif
+#ifndef JS_EVAL_FLAG_REJECT_TLA
+#define JS_EVAL_FLAG_REJECT_TLA 0
+#endif
+
 #ifndef SLIST_FOREACH_SAFE
 #define SLIST_FOREACH_SAFE(var, head, field, tvar)                                                                     \
     for ((var) = SLIST_FIRST((head)); (var) && ((tvar) = SLIST_NEXT((var), field), 1); (var) = (tvar))
@@ -1595,7 +1606,10 @@ NAPIExceptionStatus NAPIRunScript(NAPIEnv env, const char *script, const char *s
     {
         sourceUrl = "";
     }
-    JSValue returnValue = JS_Eval(env->context, script, strlen(script), sourceUrl, JS_EVAL_TYPE_GLOBAL);
+    // E10：全局脚本也允许 JSX 解析。普通 JS（Hummer 自带脚本、宿主 Web API、vendor）在
+    // JSX 解析打开时与关闭时解析结果相同，桌面 QuickJS 自测已逐字节对拍。
+    JSValue returnValue =
+        JS_Eval(env->context, script, strlen(script), sourceUrl, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_JSX);
     if (JS_IsException(returnValue))
     {
         // 异常时不 drain 作业队列：动态 import 等任务可能再抛异常，交给调用方处理即可。
@@ -1733,8 +1747,11 @@ NAPIExceptionStatus NAPIRunModule(NAPIEnv env, const char *source, const char *s
     runtime->active_env = env;
 
     // 先编译成模块对象。QuickJS 在编译阶段就会 resolve 静态依赖并调用模块加载器。
+    // E10：合成入口本身不含 JSX，但同一条编译路径也打开 JSX 与“拒绝顶层 await”，
+    // 规则与作者模块一致；构建时未定义 CONFIG_QUICKJS_JSX 时 flag 为 0（见文件头）。
     JSValue module_func = JS_Eval(env->context, source, strlen(source), sourceUrl,
-                                  JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+                                  JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_JSX |
+                                      JS_EVAL_FLAG_REJECT_TLA);
     if (JS_IsException(module_func))
     {
         goto exceptionHandler;
@@ -2264,7 +2281,12 @@ static JSModuleDef *ws_module_loader(JSContext *ctx, const char *module_name, vo
 
     // 只编译，不在这里求值；QuickJS 会在解析完成后递归 resolve 依赖，
     // 因此加载器可能嵌套调用。
-    JSValue module_func = JS_Eval(ctx, source, source_len, module_name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    // E10：作者模块与内置 SDK 模块都经过这里。JSX 原生解析交给 QuickJS；顶层 await 在
+    // 解析阶段拒绝——宿主不等待模块求值 Promise，放行会让“代码没跑”而不报错。
+    // 内置 SDK/协议模块里没有顶层 await（只有注释提到），所以统一打开不会误伤。
+    JSValue module_func = JS_Eval(ctx, source, source_len, module_name,
+                                  JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_JSX |
+                                      JS_EVAL_FLAG_REJECT_TLA);
     if (JS_IsException(module_func))
     {
         return NULL;
