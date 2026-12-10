@@ -7,8 +7,8 @@
 # qjsc 可用 QuickJS 自己的 Makefile 构建（make qjsc），或从 Android 设备上生成后
 # 把 repl.c 放到 OUT/repl.c。
 #
-# QuickJS 源码使用上游 3d5e064 加 patches/quickjs/*.patch；脚本把子模块复制到
-# OUT/quickjs-src 后打补丁，不修改 third_party/quickjs 工作区。
+# QuickJS 源码来自分叉仓 third_party/quickjs（ws 分支）；脚本把子模块复制到
+# OUT/quickjs-src，不修改 third_party/quickjs 工作区。
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -20,7 +20,7 @@ CORE="quickjs.c dtoa.c libregexp.c libunicode.c cutils.c"
 
 mkdir -p "$OUT/repl" "$OUT/libs"
 
-# QuickJS 源码副本：上游子模块 + patches/quickjs
+# QuickJS 源码副本：分叉仓 ws 分支
 QJS="$OUT/quickjs-src"
 sh "$ROOT/tools/prepare-qjs-source.sh" "$QJS"
 

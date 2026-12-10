@@ -3,8 +3,8 @@
 #
 # sh build-qjs-android.sh
 #
-# QuickJS 源码使用上游 3d5e064 加 patches/quickjs/*.patch：先把子模块复制到
-# .tooling/qjs-gn-src（.gitignore 忽略）并打补丁，再通过 qjs_src_dir 传给 GN，
+# QuickJS 源码来自分叉仓 third_party/quickjs（ws 分支）：先把子模块复制到
+# .tooling/qjs-gn-src（.gitignore 忽略），再通过 qjs_src_dir 传给 GN，
 # 不修改 third_party/quickjs 工作区。
 set -eu
 

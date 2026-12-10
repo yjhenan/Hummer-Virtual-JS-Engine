@@ -11,8 +11,8 @@
 #
 # 版本与依赖：
 # - NDK 28.2（默认 D:/Tools/android/sdk/ndk/28.2.13676358，可用 NDK 环境变量覆盖）
-# - QuickJS 上游 3d5e064（2026-06-04）加 patches/quickjs/*.patch：构建时把子模块
-#   复制到 napi/quickjs-src 再按顺序打补丁，不修改子模块工作区
+# - QuickJS 来自分叉仓 third_party/quickjs（ws 分支，含上游 3d5e064 与 T58 r7 中断改动）：
+#   构建时把子模块复制到 napi/quickjs-src，不修改子模块工作区
 # - CONFIG_VERSION 与 QuickJS 版本保持一致，升级时同步修改
 #
 # 16 KB 页：-Wl,-z,max-page-size=16384 与 -Wl,-z,common-page-size=16384 对四个 ABI 都加，
@@ -32,7 +32,7 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 cp -R "$ROOT/include" "$OUT/include"
 
-# QuickJS 源码副本：上游子模块 + patches/quickjs；产物目录里的副本不进入压缩包
+# QuickJS 源码副本：分叉仓 ws 分支；产物目录里的副本不进入压缩包
 QJS="$OUT/quickjs-src"
 sh "$ROOT/tools/prepare-qjs-source.sh" "$QJS"
 

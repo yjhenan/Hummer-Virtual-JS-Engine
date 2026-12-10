@@ -9,18 +9,25 @@ JavaScript 值，概念和操作通常映射到 ECMA-262 语言规范，API 具�
 4. 所有 JavaScript 值都抽象在一个名为 NAPIValue 的不透明类型后面。
 5. 如果出现 NAPIExceptionPendingException 说明出现 JS 异常，可以通过 napi_get_and_clear_last_exception 获取，或通过 NAPIClearLastException 清除
 
-## QuickJS 子模块与补丁
+## QuickJS 分叉仓
 
-`third_party/quickjs` 固定指向上游 `3d5e064`（QuickJS 2026-06-04），不要直接修改子模块工作区。
-仓库自己的改动以补丁形式放在 `patches/quickjs/`。构建时先把子模块复制到构建目录并应用全部补丁：
+`third_party/quickjs` 指向 `yjhenan/quickjs` 分叉仓（不是上游 `bellard/quickjs` 的某个提交）。
+上游基线 `3d5e064`（QuickJS 2026-06-04），仓库自己的 QuickJS 改动已经在分叉仓的分支里，
+不再以补丁文件放在本仓：
 
-1. `sh tools/prepare-qjs-source.sh <目标目录>`：复制子模块，按文件名顺序用 `git apply` 应用 `patches/quickjs/*.patch`；补丁打不上时报错退出，不继续编译
+- `ws`：上游 `3d5e064` + T58 r7 中断快路径，对应本仓 `qjs-fork-ws` 分支；
+- `e10-jsx`：在 `ws` 之上再加 E10 原生 JSX 与拒绝顶层 await，对应本仓 `qjs-fork-e10` 分支。
+
+构建时 `tools/prepare-qjs-source.sh <目标目录>` 只复制子模块工作树，不再应用补丁：
+
+1. `sh tools/prepare-qjs-source.sh <目标目录>`：把 `third_party/quickjs` 工作树复制到目标目录并去掉 `.git`
 2. `build-qjs-win.sh`、`tools/test-t58-win.sh`、`tools/build-qjs-cli.sh`、`build-qjs-android.sh` 已自动调用
-3. 手工 GN 构建需先执行 1，再给 `gn gen` 传 `qjs_src_dir="//<副本相对路径>"`；不传时用 `third_party/quickjs` 的未打补丁上游源码
+3. 手工 GN 构建需先执行 1，再给 `gn gen` 传 `qjs_src_dir="//<副本相对路径>"`
 
-新增或修改 QuickJS 改动时，在子模块的本地分支提交，再用
-`git -C third_party/quickjs format-patch -1 <commit> --stdout > patches/quickjs/000N-说明.patch` 导出，
-最后把子模块指针恢复到 `3d5e064`。
+修改 QuickJS 时在 `D:\Code\app\quickjs` 的对应分支提交，再把本仓子模块指针指到新提交；
+不要把本地路径写进 `.gitmodules`。远端 `origin` 还不存在时，可在本机用
+`git config submodule.third_party/quickjs.url D:/Code/app/quickjs` 覆盖 URL，
+再 `git submodule update --init third_party/quickjs` 验证。
 
 ## 代码静态分析
 
@@ -30,7 +37,7 @@ JavaScript 值，概念和操作通常映射到 ECMA-262 语言规范，API 具�
 
 ### QuickJS
 
-1. `sh tools/prepare-qjs-source.sh .tooling/qjs-analysis-src`（应用 `patches/quickjs`，见上文）
+1. `sh tools/prepare-qjs-source.sh .tooling/qjs-analysis-src`（复制分叉仓源码，见上文）
 2. `clang --analyze src/js_native_api_qjs.c --analyzer-output html -o ./static_analyze_report -I./include -I./.tooling/qjs-analysis-src`
 
 ### Hermes
