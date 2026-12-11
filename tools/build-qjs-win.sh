@@ -35,12 +35,15 @@ for pair in "arm64-v8a:aarch64-linux-android" "armeabi-v7a:armv7a-linux-androide
   mkdir -p "$obj" "$OUT/libs/$abi"
 
   for f in $CORE; do
-    "$cc" -Os -fPIC -funsigned-char -D_GNU_SOURCE -DCONFIG_VERSION=\"2026-06-04\" \
+    # E10：打开 CONFIG_QUICKJS_JSX，JS 源码里的 JSX 由 QuickJS 原生解析。
+    # 与 ws.9 构件一致，只导出 NAPI* 接口，QuickJS 内部符号一律隐藏。
+    "$cc" -Os -fPIC -funsigned-char -fvisibility=hidden -D_GNU_SOURCE \
+      -DCONFIG_QUICKJS_JSX -DCONFIG_VERSION=\"2026-06-04\" \
       -I"$QJS" -c "$QJS/$f" -o "$obj/$f.o"
   done
   for f in src/js_native_api_common.c src/js_native_api_qjs.c; do
     "$cc" -Os -fPIC -funsigned-char -fvisibility=hidden -Wno-unused-parameter -Wno-pedantic \
-      -D_GNU_SOURCE -I"$QJS" -I"$ROOT/include" \
+      -D_GNU_SOURCE -DCONFIG_QUICKJS_JSX -I"$QJS" -I"$ROOT/include" \
       -c "$ROOT/$f" -o "$obj/$(basename "$f" .c).o"
   done
   "$cc" -shared -Wl,-soname,libqjs.so \
