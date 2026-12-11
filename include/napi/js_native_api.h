@@ -148,6 +148,14 @@ NAPI_EXPORT NAPICommonStatus NAPIClearInterrupt(NAPIRuntime runtime);
 // runtime/exceeded 为空返回 NAPICommonInvalidArg。
 NAPI_EXPORT NAPICommonStatus NAPIQueryAndClearMemoryLimitExceeded(NAPIRuntime runtime, bool *exceeded);
 
+// 立即跑一次 QuickJS 的完整 GC（JS_RunGC）。只能在 JS 线程调用：runtime 是线程私有的。
+// 用途：Hummer 被移除的视图树要等 JS 包装对象回收后才从 ObjectPool 释放；JS 堆本身很小、
+// 原生视图很多时，QuickJS 按 js_malloc 触发的 GC 会来得很晚，进程 RSS 先到看门狗上限。
+// 宿主在 RSS 越过软水位、或看门狗准备按超限杀进程之前主动调用，把可回收的旧视图树收掉。
+// 一次调用只收当前可达性已经断开的对象；Hummer 的 onDestroy 还会逐层 post 解保护，
+// 所以通常要隔一会儿再调用一次（2–3 轮）才能收完整棵旧树。
+NAPI_EXPORT NAPICommonStatus NAPICollectGarbage(NAPIRuntime runtime);
+
 // ---- fork 扩展：原生 ES 模块加载 ----
 // C 侧不读文件系统。模块名规范化与源码都由宿主提供（Hummer JNI 转给 Java/Kotlin）；
 // 宿主也可以先用 NAPISetModuleSource 预置整张模块表，加载器先查表，未命中再回调。

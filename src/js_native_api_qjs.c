@@ -2453,6 +2453,18 @@ NAPICommonStatus NAPIQueryAndClearMemoryLimitExceeded(NAPIRuntime runtime, bool 
     return NAPICommonOK;
 }
 
+NAPICommonStatus NAPICollectGarbage(NAPIRuntime runtime)
+{
+    CHECK_ARG(runtime, Common)
+
+    // 必须在 JS 线程调用：QuickJS runtime 不做跨线程同步。
+    // JS_RunGC 会跑完整一轮标记清除，并把弱引用/终结器一并处理；Hummer 的 Recycler
+    // 析构就在这一轮里把 Java 侧 HMBase 从 ObjectPool 移除。
+    JS_RunGC(runtime->runtime);
+
+    return NAPICommonOK;
+}
+
 // NAPIGenericFailure/NAPIMemoryError
 NAPIErrorStatus NAPICreateEnv(NAPIEnv *env, NAPIRuntime runtime)
 {
