@@ -156,6 +156,37 @@ NAPI_EXPORT NAPICommonStatus NAPIQueryAndClearMemoryLimitExceeded(NAPIRuntime ru
 // 所以通常要隔一会儿再调用一次（2–3 轮）才能收完整棵旧树。
 NAPI_EXPORT NAPICommonStatus NAPICollectGarbage(NAPIRuntime runtime);
 
+// 读当前 runtime 的 QuickJS 堆分项（JS_ComputeMemoryUsage）。只能在 JS 线程调用。
+// 用途：调试时看 JS 堆里是字符串、对象还是数组占了大头（T60 r39）；遍历整个堆，
+// 堆大时要几十毫秒，不要放在热路径上。
+// out 按下面的下标依次写入，最多写 count 个；count 小于 NAPI_MEMORY_USAGE_COUNT 时只写前 count 个。
+enum
+{
+    NAPI_MEMORY_MALLOC_SIZE = 0,   // QuickJS 分配器统计的总字节（与内存上限同口径）
+    NAPI_MEMORY_MALLOC_LIMIT,      // 当前上限，-1 为不限制
+    NAPI_MEMORY_MALLOC_COUNT,
+    NAPI_MEMORY_ATOM_COUNT,
+    NAPI_MEMORY_ATOM_SIZE,
+    NAPI_MEMORY_STR_COUNT,
+    NAPI_MEMORY_STR_SIZE,
+    NAPI_MEMORY_OBJ_COUNT,
+    NAPI_MEMORY_OBJ_SIZE,
+    NAPI_MEMORY_PROP_COUNT,
+    NAPI_MEMORY_PROP_SIZE,
+    NAPI_MEMORY_SHAPE_COUNT,
+    NAPI_MEMORY_SHAPE_SIZE,
+    NAPI_MEMORY_JS_FUNC_COUNT,
+    NAPI_MEMORY_JS_FUNC_SIZE,      // 含字节码
+    NAPI_MEMORY_C_FUNC_COUNT,
+    NAPI_MEMORY_ARRAY_COUNT,
+    NAPI_MEMORY_FAST_ARRAY_COUNT,
+    NAPI_MEMORY_FAST_ARRAY_ELEMENTS,
+    NAPI_MEMORY_BINARY_OBJECT_COUNT,
+    NAPI_MEMORY_BINARY_OBJECT_SIZE, // ArrayBuffer/TypedArray 的数据
+    NAPI_MEMORY_USAGE_COUNT
+};
+NAPI_EXPORT NAPICommonStatus NAPIGetMemoryUsage(NAPIRuntime runtime, int64_t *out, size_t count);
+
 // ---- fork 扩展：原生 ES 模块加载 ----
 // C 侧不读文件系统。模块名规范化与源码都由宿主提供（Hummer JNI 转给 Java/Kotlin）；
 // 宿主也可以先用 NAPISetModuleSource 预置整张模块表，加载器先查表，未命中再回调。

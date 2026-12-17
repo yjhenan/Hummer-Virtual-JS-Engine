@@ -2465,6 +2465,35 @@ NAPICommonStatus NAPICollectGarbage(NAPIRuntime runtime)
     return NAPICommonOK;
 }
 
+NAPICommonStatus NAPIGetMemoryUsage(NAPIRuntime runtime, int64_t *out, size_t count)
+{
+    CHECK_ARG(runtime, Common)
+    CHECK_ARG(out, Common)
+
+    // 必须在 JS 线程调用：遍历整个堆，期间不能有分配。
+    JSMemoryUsage u;
+    JS_ComputeMemoryUsage(runtime->runtime, &u);
+    int64_t values[NAPI_MEMORY_USAGE_COUNT] = {
+        u.malloc_size, u.malloc_limit, u.malloc_count,
+        u.atom_count, u.atom_size,
+        u.str_count, u.str_size,
+        u.obj_count, u.obj_size,
+        u.prop_count, u.prop_size,
+        u.shape_count, u.shape_size,
+        u.js_func_count, u.js_func_size,
+        u.c_func_count, u.array_count,
+        u.fast_array_count, u.fast_array_elements,
+        u.binary_object_count, u.binary_object_size,
+    };
+    size_t n = count < NAPI_MEMORY_USAGE_COUNT ? count : NAPI_MEMORY_USAGE_COUNT;
+    for (size_t i = 0; i < n; i++)
+    {
+        out[i] = values[i];
+    }
+
+    return NAPICommonOK;
+}
+
 // NAPIGenericFailure/NAPIMemoryError
 NAPIErrorStatus NAPICreateEnv(NAPIEnv *env, NAPIRuntime runtime)
 {
